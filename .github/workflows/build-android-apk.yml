@@ -18,19 +18,21 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Setup Node.js 24
+      - name: Setup Node.js 24 (required by Capacitor 9)
         uses: actions/setup-node@v4
         with:
           node-version: '24'
 
-      - name: Setup Java 21
+      - name: Setup Java 21 (required by Capacitor Android 9 / Gradle)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK & accept licenses
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
       - name: Accept Android SDK licenses
@@ -41,10 +43,11 @@ jobs:
 
       - name: Build web assets
         env:
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://ais-pre-ycgnrvgquiahpeanacbblb-817899216919.us-west2.run.app' }}
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL || 'https://ais-pre-ycgnrvgquiahpeanacbblb-817899216919.us-west2.run.app' }}
+          VITE_ONNX_MODEL_URL: ${{ secrets.VITE_ONNX_MODEL_URL || vars.VITE_ONNX_MODEL_URL || '/models/vocal_2stem_quant.onnx' }}
         run: npm run build
 
-      - name: Ensure Capacitor Android platform, permissions & orientation
+      - name: Initialize Capacitor Android platform, permissions & free orientation
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
@@ -89,9 +92,9 @@ jobs:
 
       - name: Inject official PiuKê Android launcher icons & background
         run: |
-          python3 -m venv /tmp/piuke-icon-env
-          /tmp/piuke-icon-env/bin/pip install --quiet pillow
-          /tmp/piuke-icon-env/bin/python - << 'EOF'
+          python3 -c "import PIL" 2>/dev/null || python3 -m pip install --break-system-packages --quiet pillow || true
+          if python3 -c "import PIL" 2>/dev/null; then
+            python3 - << 'EOF'
           import os
           from PIL import Image, ImageDraw
 
@@ -132,17 +135,49 @@ jobs:
           with open(os.path.join(values_dir, "ic_launcher_background.xml"), "w", encoding="utf-8") as f:
               f.write(bg_xml)
           EOF
-          npx cap sync android
+          fi
 
-      - name: Build & Package PiuKe-Android.apk
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Build Debug APK with Gradle
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
-          mkdir -p ../release-assets
-          cp app/build/outputs/apk/debug/app-debug.apk ../release-assets/PiuKe-Android.apk
+
+      - name: Package android-apk/PiuKe-Android.apk
+        run: |
+          APK_SOURCE="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "${APK_SOURCE}" ]; then
+            echo "Erro: APK não encontrado em ${APK_SOURCE}"
+            exit 1
+          fi
+          mkdir -p android-apk
+          cp "${APK_SOURCE}" android-apk/PiuKe-Android.apk
+          ls -lh android-apk/PiuKe-Android.apk
+
+      - name: Upload PiuKe-Android-APK artifact (permanent backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PiuKe-Android-APK
+          path: android-apk/PiuKe-Android.apk
+
+      - name: Commit and push android-apk/PiuKe-Android.apk to branch
+        run: |
+          TARGET_BRANCH="${GITHUB_REF_NAME:-main}"
+          rm -rf android dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f android-apk/PiuKe-Android.apk
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: atualiza android-apk/PiuKe-Android.apk [skip ci]"
+            git pull --rebase origin "${TARGET_BRANCH}" || true
+            git push origin "HEAD:${TARGET_BRANCH}"
+          fi
 
       - name: Publish PiuKê APK to GitHub Releases
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-android
@@ -158,25 +193,4 @@ jobs:
           make_latest: true
           fail_on_unmatched_files: true
           files: |
-            release-assets/PiuKe-Android.apk
-
-      - name: Upload PiuKê APK workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: piuke-android-apk
-          path: release-assets/PiuKe-Android.apk
-
-      - name: Save PiuKe-Android.apk into android-apk folder
-        run: |
-          TARGET_BRANCH="${GITHUB_REF_NAME:-main}"
-          mkdir -p android-apk
-          cp release-assets/PiuKe-Android.apk android-apk/PiuKe-Android.apk
-          rm -rf android release-assets dist
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add android-apk/PiuKe-Android.apk
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: atualiza PiuKe-Android.apk na pasta android-apk [skip ci]"
-            git pull --rebase origin "${TARGET_BRANCH}" || true
-            git push origin "HEAD:${TARGET_BRANCH}"
-          fi
+            android-apk/PiuKe-Android.apk
