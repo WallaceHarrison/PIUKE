@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -32,7 +35,7 @@ jobs:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://ais-pre-ycgnrvgquiahpeanacbblb-817899216919.us-west2.run.app' }}
         run: npm run build
 
-      - name: Ensure Capacitor Android platform & audio permissions
+      - name: Ensure Capacitor Android platform, permissions & orientation
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
@@ -74,16 +77,84 @@ jobs:
             }
             fs.writeFileSync(p, xml, "utf8");
           '
+
+      - name: Inject official PiuKê Android launcher icons & splash
+        run: |
+          python3 -m pip install --quiet pillow
+          python3 - << 'EOF'
+          import os
+          from PIL import Image, ImageDraw
+
+          res_dir = "android/app/src/main/res"
+          icon_any = Image.open("public/pwa-512x512.png").convert("RGBA")
+          icon_mask = Image.open("public/pwa-maskable-512x512.png").convert("RGBA")
+
+          densities = {
+              "mipmap-mdpi": (48, 108),
+              "mipmap-hdpi": (72, 162),
+              "mipmap-xhdpi": (96, 216),
+              "mipmap-xxhdpi": (144, 324),
+              "mipmap-xxxhdpi": (192, 432),
+          }
+
+          for folder, (legacy_px, fg_px) in densities.items():
+              target = os.path.join(res_dir, folder)
+              os.makedirs(target, exist_ok=True)
+
+              # Legacy square launcher icon on Ice-White canvas
+              bg = Image.new("RGBA", (legacy_px, legacy_px), (244, 247, 250, 255))
+              resized_any = icon_any.resize((legacy_px, legacy_px), Image.Resampling.LANCZOS)
+              bg.paste(resized_any, (0, 0), resized_any)
+              bg.save(os.path.join(target, "ic_launcher.png"), "PNG")
+
+              # Round launcher icon
+              round_img = Image.new("RGBA", (legacy_px, legacy_px), (0, 0, 0, 0))
+              mask = Image.new("L", (legacy_px, legacy_px), 0)
+              draw = ImageDraw.Draw(mask)
+              draw.ellipse((0, 0, legacy_px - 1, legacy_px - 1), fill=255)
+              round_img.paste(bg, (0, 0), mask)
+              round_img.save(os.path.join(target, "ic_launcher_round.png"), "PNG")
+
+              # Adaptive icon foreground (uses padded maskable art)
+              fg_img = icon_mask.resize((fg_px, fg_px), Image.Resampling.LANCZOS)
+              fg_img.save(os.path.join(target, "ic_launcher_foreground.png"), "PNG")
+
+          values_dir = os.path.join(res_dir, "values")
+          os.makedirs(values_dir, exist_ok=True)
+          bg_xml = '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#F4F7FA</color>\n</resources>\n'
+          with open(os.path.join(values_dir, "ic_launcher_background.xml"), "w", encoding="utf-8") as f:
+              f.write(bg_xml)
+          EOF
           npx cap sync android
 
-      - name: Build Debug APK
+      - name: Build & Package PiuKe-Android.apk
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug
+          mkdir -p ../release-assets
+          cp app/build/outputs/apk/debug/app-debug.apk ../release-assets/PiuKe-Android.apk
 
-      - name: Upload PiuKê APK artifact
+      - name: Publish PiuKê APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-android
+          name: PiuKê Karaokê Android (APK)
+          body: |
+            Versão instalável do PiuKê Karaokê para celulares e tablets Android (rotação livre vertical e horizontal).
+
+            ### Como instalar no seu tablet ou celular Android:
+            1. Toque no arquivo **PiuKe-Android.apk** abaixo para baixar.
+            2. Abra o arquivo baixado e toque em **Instalar** (se solicitado, habilite "Permitir desta fonte").
+            3. Abra o aplicativo **PiuKê** com a logo oficial e permita o acesso ao microfone.
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/PiuKe-Android.apk
+
+      - name: Upload PiuKê APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: piuke-android-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: release-assets/PiuKe-Android.apk

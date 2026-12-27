@@ -9,7 +9,6 @@ import {
   Mic,
   MicOff,
   Package,
-  RefreshCw,
   Smartphone,
   Tablet,
   Volume2,
@@ -107,6 +106,13 @@ export function AndroidInstallModal({ open, onClose }: AndroidInstallModalProps)
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [installFeedback, setInstallFeedback] = useState<string | null>(null);
+  const [repoUrlInput, setRepoUrlInput] = useState(() => {
+    try {
+      return localStorage.getItem('piuke_github_repo_url') || '';
+    } catch {
+      return '';
+    }
+  });
 
   const [micActive, setMicActive] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
@@ -365,7 +371,7 @@ export function AndroidInstallModal({ open, onClose }: AndroidInstallModalProps)
             [
               { id: 'install', label: '1. Instalar', icon: Download },
               { id: 'diagnostic', label: '2. Testar Hardware', icon: Mic },
-              { id: 'apk', label: '3. Gerar .APK', icon: Package },
+              { id: 'apk', label: '3. Baixar .APK', icon: Package },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
@@ -635,57 +641,119 @@ export function AndroidInstallModal({ open, onClose }: AndroidInstallModalProps)
 
           {tab === 'apk' && (
             <div className="space-y-4">
-              <div className="rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 p-4 space-y-2">
-                <p className="font-display text-sm font-extrabold text-[#0F172A]">
-                  Geração automática de .APK Android (Capacitor + GitHub Actions)
-                </p>
-                <p className="text-xs text-[#475569] leading-relaxed">
-                  O PiuKê já inclui as dependências nativas do Capacitor (
-                  <code className="px-1.5 py-0.5 rounded bg-[#0F172A] text-[#FFE600] font-mono text-[11px]">
-                    com.piuke.karaoke
-                  </code>
-                  ), haptic feedback e um fluxo automático que compila o arquivo{' '}
-                  <strong className="text-[#0F172A]">app-debug.apk</strong> com permissões de
-                  microfone ao enviar o projeto para o GitHub.
-                </p>
-              </div>
+              {(() => {
+                const cleaned = repoUrlInput.trim().replace(/\/+$/, '');
+                const ghMatch = /^https:\/\/github\.com\/([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?$/i.exec(
+                  cleaned
+                );
+                const repoBase = ghMatch ? `https://github.com/${ghMatch[1]}/${ghMatch[2]}` : null;
+                const releasesUrl = repoBase ? `${repoBase}/releases` : null;
+                const directApkUrl = repoBase
+                  ? `${repoBase}/releases/latest/download/PiuKe-Android.apk`
+                  : null;
 
-              <div className="rounded-3xl bg-[#0F172A] border-2 border-black p-4 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-extrabold text-[#FFE600]">
-                    Comandos para compilar localmente no Android Studio
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => copyText(CAPACITOR_COMMANDS, 'cmd')}
-                    className="min-h-[34px] px-2.5 py-1 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-white flex items-center gap-1"
-                  >
-                    {copiedCmd ? (
-                      <>
-                        <Check className="w-3 h-3 text-[#00D4FF]" />
-                        <span>Copiado</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3 h-3" />
-                        <span>Copiar</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-                <pre className="text-xs font-mono leading-relaxed overflow-x-auto text-[#E2E8F0]">
-                  {CAPACITOR_COMMANDS}
-                </pre>
-              </div>
+                return (
+                  <>
+                    <div className="rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 p-4 space-y-3">
+                      <p className="font-display text-sm font-extrabold text-[#0F172A]">
+                        Baixar PiuKe-Android.apk pelo GitHub Releases
+                      </p>
+                      <p className="text-xs text-[#475569] leading-relaxed">
+                        Ao sincronizar o projeto pelo botão <strong>GitHub</strong>, o workflow
+                        compila automaticamente o pacote{' '}
+                        <strong className="text-[#0F172A]">PiuKe-Android.apk</strong> com a logo
+                        nova do PiuKê, rotação vertical/horizontal e conexão direta com este
+                        servidor, publicando o botão de download na aba <strong>Releases</strong>.
+                      </p>
 
-              <p className="text-xs text-[#475569] flex items-start gap-2">
-                <RefreshCw className="w-3.5 h-3.5 text-[#0099CC] shrink-0 mt-0.5" />
-                <span>
-                  Enquanto o APK não é gerado no GitHub ou PC, use a aba{' '}
-                  <strong className="text-[#0F172A]">1. Instalar</strong> para testar imediatamente
-                  em tela cheia no seu Android.
-                </span>
-              </p>
+                      <div className="space-y-1.5 pt-1">
+                        <label
+                          htmlFor="piuke-github-repo-input"
+                          className="block text-xs font-extrabold text-[#0F172A]"
+                        >
+                          Cole o link do seu repositório GitHub (opcional):
+                        </label>
+                        <input
+                          id="piuke-github-repo-input"
+                          type="url"
+                          value={repoUrlInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setRepoUrlInput(val);
+                            try {
+                              localStorage.setItem('piuke_github_repo_url', val);
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          placeholder="https://github.com/seu-usuario/piuke"
+                          className="w-full min-h-[44px] px-3.5 py-2 rounded-2xl bg-[#F4F7FA] border-2 border-[#CBD5E1] focus:border-[#00D4FF] focus:outline-none text-xs font-mono text-[#0F172A]"
+                        />
+                      </div>
+
+                      {directApkUrl && releasesUrl ? (
+                        <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                          <a
+                            href={directApkUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex-1 min-h-[46px] px-4 py-2.5 rounded-2xl bg-[#00D4FF] border-2 border-[#0099CC] border-b-4 text-[#0F172A] font-display text-xs font-extrabold uppercase tracking-wide flex items-center justify-center gap-2 active:border-b-2 active:translate-y-[2px] transition-all"
+                          >
+                            <Download className="w-4 h-4" />
+                            <span>Baixar PiuKe-Android.apk</span>
+                          </a>
+                          <a
+                            href={releasesUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-[46px] px-4 py-2.5 rounded-2xl bg-white border-2 border-[#CBD5E1] border-b-4 hover:border-[#00D4FF] text-[#0F172A] font-display text-xs font-extrabold flex items-center justify-center gap-1.5"
+                          >
+                            <ExternalLink className="w-4 h-4" />
+                            <span>Abrir Releases</span>
+                          </a>
+                        </div>
+                      ) : (
+                        <p className="text-xs font-medium text-[#64748B]">
+                          Depois de enviar para o GitHub, aguarde ~2 minutos a aba{' '}
+                          <strong className="text-[#0F172A]">Actions</strong> finalizar e abra{' '}
+                          <strong className="text-[#0F172A]">Releases</strong> no repositório para
+                          baixar o APK direto no tablet.
+                        </p>
+                      )}
+                    </div>
+
+                    <details className="rounded-3xl bg-[#0F172A] border-2 border-black p-4">
+                      <summary className="text-xs font-extrabold text-[#FFE600] cursor-pointer select-none">
+                        Avançado: compilar manualmente no Android Studio
+                      </summary>
+                      <div className="mt-3 space-y-3">
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => copyText(CAPACITOR_COMMANDS, 'cmd')}
+                            className="min-h-[34px] px-2.5 py-1 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-white flex items-center gap-1"
+                          >
+                            {copiedCmd ? (
+                              <>
+                                <Check className="w-3 h-3 text-[#00D4FF]" />
+                                <span>Copiado</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>Copiar</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <pre className="text-xs font-mono leading-relaxed overflow-x-auto text-[#E2E8F0]">
+                          {CAPACITOR_COMMANDS}
+                        </pre>
+                      </div>
+                    </details>
+                  </>
+                );
+              })()}
             </div>
           )}
         </div>
