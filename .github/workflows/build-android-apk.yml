@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-piuke-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -33,9 +37,9 @@ jobs:
           java-version: '21'
 
       - name: Setup Android SDK (native runner SDK)
+        shell: bash
         run: |
           SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          mkdir -p "${SDK_DIR}"
           echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
 
@@ -55,21 +59,24 @@ jobs:
             echo "sdkmanager não encontrado no runner; baixando commandlinetools oficiais..."
             TMP_ZIP="/tmp/commandlinetools-linux.zip"
             curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "${TMP_ZIP}"
-            mkdir -p "${SDK_DIR}/cmdline-tools"
-            rm -rf "${SDK_DIR}/cmdline-tools/latest" /tmp/cmdline-tools-extract
+            sudo mkdir -p "${SDK_DIR}/cmdline-tools"
+            sudo rm -rf "${SDK_DIR}/cmdline-tools/latest" /tmp/cmdline-tools-extract
             unzip -q "${TMP_ZIP}" -d /tmp/cmdline-tools-extract
-            mv /tmp/cmdline-tools-extract/cmdline-tools "${SDK_DIR}/cmdline-tools/latest"
+            sudo mv /tmp/cmdline-tools-extract/cmdline-tools "${SDK_DIR}/cmdline-tools/latest"
+            sudo chmod +x "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager"
             rm -rf "${TMP_ZIP}" /tmp/cmdline-tools-extract
             SDKMANAGER="${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager"
           fi
 
-          chmod +x "${SDKMANAGER}"
+          sudo mkdir -p "${SDK_DIR}/licenses"
+          sudo chmod -R a+rwX "${SDK_DIR}/licenses" || true
           echo "SDKMANAGER_BIN=${SDKMANAGER}" >> "$GITHUB_ENV"
           echo "$(dirname "${SDKMANAGER}")" >> "$GITHUB_PATH"
           echo "${SDK_DIR}/platform-tools" >> "$GITHUB_PATH"
           echo "Android SDK pronto em ${SDK_DIR} (sdkmanager: ${SDKMANAGER})"
 
       - name: Accept Android SDK licenses
+        shell: bash
         run: |
           SDKMANAGER="${SDKMANAGER_BIN:-$(command -v sdkmanager || true)}"
           if [ -n "${SDKMANAGER}" ] && [ -x "${SDKMANAGER}" ]; then
@@ -82,7 +89,7 @@ jobs:
           fi
 
       - name: Install npm dependencies
-        run: npm install --legacy-peer-deps
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Build web assets
         env:
@@ -91,6 +98,7 @@ jobs:
         run: npm run build
 
       - name: Initialize Capacitor Android platform, permissions & free orientation
+        shell: bash
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
@@ -134,7 +142,9 @@ jobs:
           '
 
       - name: Inject official PiuKê Android launcher icons & background
+        shell: bash
         run: |
+          set +e
           python3 -c "import PIL" 2>/dev/null || python3 -m pip install --break-system-packages --quiet pillow || true
           if python3 -c "import PIL" 2>/dev/null; then
             python3 - << 'EOF'
@@ -179,6 +189,7 @@ jobs:
               f.write(bg_xml)
           EOF
           fi
+          exit 0
 
       - name: Sync Capacitor Android project
         run: npx cap sync android
@@ -190,8 +201,17 @@ jobs:
           ./gradlew assembleDebug --no-daemon
 
       - name: Package android-apk/PiuKe-Android.apk
+        shell: bash
         run: |
           APK_SOURCE="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "${APK_SOURCE}" ]; then
+            for f in android/app/build/outputs/apk/debug/*.apk; do
+              if [ -s "${f}" ]; then
+                APK_SOURCE="${f}"
+                break
+              fi
+            done
+          fi
           if [ ! -s "${APK_SOURCE}" ]; then
             echo "Erro: APK não encontrado em ${APK_SOURCE}"
             exit 1
@@ -205,27 +225,24 @@ jobs:
         with:
           name: PiuKe-Android-APK
           path: android-apk/PiuKe-Android.apk
+          retention-days: 30
 
       - name: Publish PiuKê APK to GitHub Releases
         continue-on-error: true
-        uses: softprops/action-gh-release@v2
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: latest-android
-          name: PiuKê Karaokê Android (APK)
-          body: |
-            Versão instalável do PiuKê Karaokê para celulares e tablets Android (rotação livre vertical e horizontal).
-
-            ### Como instalar no seu tablet ou celular Android:
-            1. Toque no arquivo **PiuKe-Android.apk** abaixo para baixar.
-            2. Abra o arquivo baixado e toque em **Instalar** (se solicitado, habilite "Permitir desta fonte").
-            3. Abra o aplicativo **PiuKê** com a logo oficial e permita o acesso ao microfone.
-          prerelease: false
-          make_latest: true
-          fail_on_unmatched_files: true
-          files: |
-            android-apk/PiuKe-Android.apk
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-android"
+          NOTES="Versão instalável do PiuKê Karaokê para celulares e tablets Android (rotação livre vertical e horizontal)."
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" android-apk/PiuKe-Android.apk --clobber
+            gh release edit "${TAG}" --title "PiuKê Karaokê Android (APK)" --notes "${NOTES}" --latest
+          else
+            gh release create "${TAG}" android-apk/PiuKe-Android.apk \
+              --title "PiuKê Karaokê Android (APK)" \
+              --notes "${NOTES}" \
+              --latest
+          fi
 
       - name: Commit and push android-apk/PiuKe-Android.apk to branch
         continue-on-error: true
@@ -237,6 +254,6 @@ jobs:
           git add -f android-apk/PiuKe-Android.apk
           if ! git diff --cached --quiet; then
             git commit -m "chore: atualiza android-apk/PiuKe-Android.apk [skip ci]"
-            git pull --rebase origin "${TARGET_BRANCH}" || true
+            git pull --rebase --autostash origin "${TARGET_BRANCH}" || true
             git push origin "HEAD:${TARGET_BRANCH}"
           fi
