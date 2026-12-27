@@ -4,8 +4,7 @@ on:
   push:
     branches: [ main, master ]
     paths-ignore:
-      - 'android-apk/**'
-      - 'README.md'
+      - 'android-apk/PiuKe-Android.apk'
   workflow_dispatch:
 
 permissions:
@@ -20,6 +19,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup Node.js 24 (required by Capacitor 9)
         uses: actions/setup-node@v4
@@ -36,7 +36,11 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Install npm dependencies
         run: npm install --legacy-peer-deps
@@ -163,22 +167,11 @@ jobs:
           name: PiuKe-Android-APK
           path: android-apk/PiuKe-Android.apk
 
-      - name: Commit and push android-apk/PiuKe-Android.apk to branch
-        run: |
-          TARGET_BRANCH="${GITHUB_REF_NAME:-main}"
-          rm -rf android dist
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f android-apk/PiuKe-Android.apk
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: atualiza android-apk/PiuKe-Android.apk [skip ci]"
-            git pull --rebase origin "${TARGET_BRANCH}" || true
-            git push origin "HEAD:${TARGET_BRANCH}"
-          fi
-
       - name: Publish PiuKê APK to GitHub Releases
         continue-on-error: true
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: latest-android
           name: PiuKê Karaokê Android (APK)
@@ -194,3 +187,17 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             android-apk/PiuKe-Android.apk
+
+      - name: Commit and push android-apk/PiuKe-Android.apk to branch
+        continue-on-error: true
+        run: |
+          TARGET_BRANCH="${GITHUB_REF_NAME:-main}"
+          rm -rf android dist package-lock.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f android-apk/PiuKe-Android.apk
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: atualiza android-apk/PiuKe-Android.apk [skip ci]"
+            git pull --rebase origin "${TARGET_BRANCH}" || true
+            git push origin "HEAD:${TARGET_BRANCH}"
+          fi
