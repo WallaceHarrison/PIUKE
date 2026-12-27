@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -11,6 +11,8 @@ import {
   RefreshCw,
   ShieldCheck,
   User,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   BootstrapStatus,
@@ -26,8 +28,12 @@ import {
 import { CustomMediaSlot } from '../utils/customMediaStore';
 import { triggerTactileFeedback } from '../utils/nativeAndroid';
 import { PWAInstallButton } from './AndroidInstallModal';
+import { CinematicStageCanvas } from './LoginLounge/CinematicStageCanvas';
+import { LivingMascotLayer } from './LoginLounge/LivingMascotLayer';
+import { LoungeAudioEngine } from './LoginLounge/loungeAudio';
+import { createStageBridge } from './LoginLounge/stageBridge';
 import { PiukeLogo } from './PiukeMascot';
-import { Button3D, GamifiedCard } from './ui/DuolingoPrimitives';
+import { Button3D } from './ui/DuolingoPrimitives';
 
 type AuthStep =
   | 'login'
@@ -43,6 +49,10 @@ interface LoginViewProps {
   onAuthenticated: (session: UserSession) => void;
   onOpenAndroidInstall?: () => void;
   onReplayIntro?: () => void;
+  /** Dispara flash suave de abertura dos holofotes quando o vídeo de intro termina */
+  revealSignal?: number;
+  /** Vídeo ambiente opcional em loop por baixo do canvas */
+  ambientVideoSrc?: string;
 }
 
 export function LoginView({
@@ -51,6 +61,8 @@ export function LoginView({
   onAuthenticated,
   onOpenAndroidInstall,
   onReplayIntro,
+  revealSignal = 0,
+  ambientVideoSrc,
 }: LoginViewProps) {
   const [step, setStep] = useState<AuthStep>('login');
   const [identifier, setIdentifier] = useState('');
@@ -63,6 +75,130 @@ export function LoginView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const [soundMuted, setSoundMuted] = useState(false);
+
+  // Ponte 60fps entre Canvas volumétrico, física do PiuKê e borda superior do card
+  const bridge = useMemo(() => createStageBridge(), []);
+  const audioRef = useRef<LoungeAudioEngine | null>(null);
+  if (!audioRef.current) {
+    audioRef.current = new LoungeAudioEngine();
+  }
+
+  // CRÍTICO: fecha AudioContext completamente ao sair da tela de login (zero conflito com microfone/YIN)
+  useEffect(() => {
+    const engine = audioRef.current;
+    return () => {
+      engine?.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    audioRef.current?.setMuted(soundMuted);
+  }, [soundMuted]);
+
+  useEffect(() => {
+    if (revealSignal > 0) {
+      bridge.triggerRevealFlash();
+    }
+  }, [revealSignal, bridge]);
+
+  // Ergonomia mobile: adapta a posição do card quando o teclado virtual Android abre
+  const [isInputFocused, setIsInputFocused] = useState(false);
+  const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
+  const authCardRef = useRef<HTMLDivElement | null>(null);
+  const blurTimeoutRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const baselineHeight = window.innerHeight;
+    const handleViewportResize = () => {
+      setIsKeyboardOpen(baselineHeight - vv.height > 140);
+    };
+    vv.addEventListener('resize', handleViewportResize);
+    return () => vv.removeEventListener('resize', handleViewportResize);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (blurTimeoutRef.current !== null) {
+        window.clearTimeout(blurTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  // Mantém bridge.cardBounds sincronizado com a cápsula de login (borda superior = chão real do palco do PiuKê!)
+  useEffect(() => {
+    const syncCardBounds = () => {
+      const el = authCardRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        bridge.cardBounds = {
+          top: r.top,
+          left: r.left,
+          right: r.right,
+          bottom: r.bottom,
+          width: r.width,
+          height: r.height,
+        };
+      }
+    };
+
+    syncCardBounds();
+    const rafId = window.requestAnimationFrame(syncCardBounds);
+    const timer = window.setTimeout(syncCardBounds, 280);
+
+    let observer: ResizeObserver | null = null;
+    if (authCardRef.current && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncCardBounds);
+      observer.observe(authCardRef.current);
+    }
+
+    window.addEventListener('resize', syncCardBounds, { passive: true });
+    window.addEventListener('scroll', syncCardBounds, { passive: true });
+    window.visualViewport?.addEventListener('resize', syncCardBounds);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timer);
+      observer?.disconnect();
+      window.removeEventListener('resize', syncCardBounds);
+      window.removeEventListener('scroll', syncCardBounds);
+      window.visualViewport?.removeEventListener('resize', syncCardBounds);
+    };
+  }, [bridge, step, isInputFocused, isKeyboardOpen, error, info, previewCode]);
+
+  const handleCardFocusCapture = (e: React.FocusEvent<HTMLDivElement>) => {
+    const tag = e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      if (blurTimeoutRef.current !== null) {
+        window.clearTimeout(blurTimeoutRef.current);
+        blurTimeoutRef.current = null;
+      }
+      setIsInputFocused(true);
+    }
+  };
+
+  const handleCardBlurCapture = () => {
+    if (blurTimeoutRef.current !== null) {
+      window.clearTimeout(blurTimeoutRef.current);
+    }
+    blurTimeoutRef.current = window.setTimeout(() => {
+      const activeEl = document.activeElement;
+      const stillInCard =
+        activeEl !== null &&
+        authCardRef.current?.contains(activeEl) &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT');
+      if (!stillInCard) {
+        setIsInputFocused(false);
+      }
+    }, 120);
+  };
+
+  const loungeCompact = isInputFocused || isKeyboardOpen;
 
   const trialSongs = bootstrap?.freeTrialSongs ?? 5;
   const priceBrl = bootstrap?.subscriptionPriceBrl ?? 50;
@@ -238,247 +374,491 @@ export function LoginView({
   };
 
   const inputClass =
-    'w-full h-12 pl-10 pr-4 rounded-2xl bg-[#F8FAFC] border-2 border-[#E2E8F0] text-sm font-medium text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#00D4FF] focus:bg-white transition-colors';
+    'w-full h-11 pl-10 pr-3.5 rounded-2xl bg-[#050A18]/75 border border-cyan-400/25 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00D4FF] focus:bg-[#050A18]/95 transition-colors';
 
   const simpleInputClass =
-    'w-full h-12 px-4 rounded-2xl bg-[#F8FAFC] border-2 border-[#E2E8F0] text-sm font-medium text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#00D4FF] focus:bg-white transition-colors';
+    'w-full h-11 px-3.5 rounded-2xl bg-[#050A18]/75 border border-cyan-400/25 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00D4FF] focus:bg-[#050A18]/95 transition-colors';
 
   return (
-    <div className="min-h-screen-safe bg-[#F4F7FA] text-[#0F172A] pt-safe pb-safe px-safe">
-      <div className="max-w-md landscape:max-w-4xl md:max-w-4xl mx-auto min-h-screen-safe px-4 py-4 sm:py-6 flex flex-col justify-between gap-4 sm:gap-5">
-        {/* Top Utility Strip */}
-        <div className="flex items-center justify-between gap-2">
-          {onReplayIntro ? (
+    <div className="relative min-h-screen-safe bg-[#050814] text-white overflow-x-hidden">
+      {/* CAMADAS 1-5: Motor Cinematográfico 60fps em Canvas (100% tocável em 360° ao redor do login) */}
+      <CinematicStageCanvas
+        bridge={bridge}
+        audio={audioRef.current}
+        ambientVideoSrc={ambientVideoSrc}
+      />
+
+      {/* CAMADA INTERATIVA: Mascote PiuKê vivo habitando o topo da caixa de login */}
+      <LivingMascotLayer
+        bridge={bridge}
+        audio={audioRef.current}
+        isInputFocused={loungeCompact}
+        customMedia={customMedia}
+      />
+
+      {/* CAMADA UI FLUTUANTE: pointer-events-none nos containers vazios para nunca bloquear toques no palco */}
+      <div className="pointer-events-none relative z-30 min-h-screen-safe pt-safe pb-safe px-safe flex flex-col justify-between">
+        {/* Barra Superior Discreta */}
+        <div className="pointer-events-none w-full max-w-5xl mx-auto px-3.5 sm:px-5 pt-3 sm:pt-4 flex items-center justify-between gap-2">
+          <div className="pointer-events-auto flex items-center gap-2">
+            {onReplayIntro && (
+              <button
+                type="button"
+                onClick={() => {
+                  triggerTactileFeedback('light');
+                  onReplayIntro();
+                }}
+                className="min-h-[40px] px-3 rounded-xl bg-[#090F22]/65 hover:bg-[#0F172A]/85 backdrop-blur-md border border-white/15 hover:border-cyan-400/50 text-xs font-extrabold text-white/90 hover:text-white flex items-center gap-1.5 transition-all active:scale-95 shadow-lg"
+              >
+                <Play className="w-3.5 h-3.5 text-[#00D4FF] fill-current" />
+                <span>Ver abertura</span>
+              </button>
+            )}
+          </div>
+
+          {/* Logo oficial PiuKê centralizada sem bloquear toques no palco */}
+          <div className="pointer-events-none flex items-center justify-center">
+            <PiukeLogo
+              customMedia={customMedia}
+              size={54}
+              variant="bare"
+              className="drop-shadow-[0_0_16px_rgba(0,212,255,0.45)]"
+            />
+          </div>
+
+          <div className="pointer-events-auto flex items-center gap-2">
+            {onOpenAndroidInstall && (
+              <PWAInstallButton onOpenModal={onOpenAndroidInstall} variant="compact" />
+            )}
             <button
               type="button"
               onClick={() => {
                 triggerTactileFeedback('light');
-                onReplayIntro();
+                setSoundMuted((prev) => !prev);
               }}
-              className="min-h-[40px] px-3 rounded-xl bg-white border-2 border-[#E2E8F0] border-b-3 text-xs font-extrabold text-[#0F172A] hover:border-[#00D4FF] flex items-center gap-1.5 transition-all active:translate-y-0.5"
+              aria-label={soundMuted ? 'Ativar efeitos sonoros do palco' : 'Silenciar efeitos sonoros do palco'}
+              title={soundMuted ? 'Ativar som do palco' : 'Silenciar som do palco'}
+              className="min-h-[40px] min-w-[40px] rounded-xl bg-[#090F22]/65 hover:bg-[#0F172A]/85 backdrop-blur-md border border-white/15 hover:border-cyan-400/50 text-white/90 hover:text-[#00D4FF] flex items-center justify-center transition-all active:scale-95 shadow-lg"
             >
-              <Play className="w-3.5 h-3.5 text-[#0099CC] fill-current" />
-              <span>Ver abertura</span>
+              {soundMuted ? (
+                <VolumeX className="w-4 h-4 text-slate-400" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-[#00D4FF]" />
+              )}
             </button>
-          ) : (
-            <span />
-          )}
-
-          {onOpenAndroidInstall && (
-            <PWAInstallButton onOpenModal={onOpenAndroidInstall} variant="compact" />
-          )}
+          </div>
         </div>
 
-        {/* Responsive Hero + Auth Form: 1 column in portrait, 2 columns in landscape/tablet */}
-        <div className="flex-1 flex flex-col landscape:grid landscape:grid-cols-12 md:grid md:grid-cols-12 landscape:items-center md:items-center justify-center gap-5 lg:gap-8">
-          {/* Official New PiuKê Brand + Welcome Speech */}
-          <div className="landscape:col-span-5 md:col-span-5 flex flex-col items-center text-center space-y-2.5 sm:space-y-3">
-            <PiukeLogo
-              customMedia={customMedia}
-              size={156}
-              variant="bare"
-              className="drop-shadow-md [@media(orientation:landscape)_and_(max-height:500px)]:!w-28 [@media(orientation:landscape)_and_(max-height:500px)]:!h-28 sm:!w-44 sm:!h-44"
-            />
+        {/* Espaço vivo aberto acima do card (palco livre onde o PiuKê habita e o usuário brinca com luzes) */}
+        <div
+          className={`pointer-events-none flex-1 transition-[min-height] duration-300 ${
+            loungeCompact ? 'min-h-[76px]' : 'min-h-[185px] sm:min-h-[220px]'
+          }`}
+        />
 
-            <p className="text-xs sm:text-sm font-bold text-[#475569] max-w-xs leading-snug">
-              Karaokê móvel com YouTube, letra no ritmo, voz na caixa e nota real YIN!
-            </p>
-          </div>
-
-          {/* Main 3D Auth Card */}
-          <GamifiedCard className="landscape:col-span-7 md:col-span-7 w-full p-5 sm:p-6 space-y-4 sm:space-y-5">
-          {(step === 'login' || step === 'register') && (
-            <div className="grid grid-cols-2 p-1 rounded-2xl bg-[#F4F7FA] border-2 border-[#E2E8F0]">
-              <button
-                type="button"
-                onClick={() => {
-                  resetMessages();
-                  setStep('login');
-                }}
-                className={`min-h-[44px] rounded-xl font-display text-sm font-extrabold uppercase tracking-wide transition-all ${
-                  step === 'login'
-                    ? 'bg-white text-[#0F172A] border-2 border-[#00D4FF] shadow-sm'
-                    : 'text-[#64748B] hover:text-[#0F172A]'
-                }`}
-              >
-                Entrar
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  resetMessages();
-                  setStep('register');
-                }}
-                className={`min-h-[44px] rounded-xl font-display text-sm font-extrabold uppercase tracking-wide transition-all ${
-                  step === 'register'
-                    ? 'bg-white text-[#0F172A] border-2 border-[#00D4FF] shadow-sm'
-                    : 'text-[#64748B] hover:text-[#0F172A]'
-                }`}
-              >
-                Criar conta
-              </button>
-            </div>
-          )}
-
-          {/* 1. LOGIN */}
-          {step === 'login' && (
-            <form onSubmit={handleLogin} className="space-y-4">
-              <div className="space-y-0.5">
-                <h1 className="text-xl font-extrabold text-[#0F172A]">Entre para cantar</h1>
-                <p className="text-xs font-medium text-[#475569]">
-                  Acesse com seu usuário ou e-mail cadastrado.
-                </p>
+        {/* CÁPSULA FLUTUANTE DE LOGIN (terço inferior com margem visível nas laterais e na base) */}
+        <div
+          className={`pointer-events-none w-full px-3 flex flex-col items-center gap-2.5 transition-[padding] duration-300 ${
+            loungeCompact ? 'pb-3' : 'pb-5 sm:pb-7'
+          }`}
+        >
+          <div
+            ref={authCardRef}
+            onFocusCapture={handleCardFocusCapture}
+            onBlurCapture={handleCardBlurCapture}
+            className="pointer-events-auto max-w-[344px] w-[88%] mx-auto bg-[#090F22]/55 backdrop-blur-xl border border-cyan-400/30 shadow-[0_0_40px_rgba(0,212,255,0.18)] rounded-3xl p-4 sm:p-5 space-y-3.5"
+          >
+            {(step === 'login' || step === 'register') && (
+              <div className="grid grid-cols-2 p-1 rounded-2xl bg-[#050A18]/65 border border-white/10">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetMessages();
+                    setStep('login');
+                  }}
+                  className={`min-h-[42px] rounded-xl font-display text-xs sm:text-sm font-extrabold uppercase tracking-wide transition-all ${
+                    step === 'login'
+                      ? 'bg-[#122042]/90 text-white border border-[#00D4FF]/80 shadow-[0_0_14px_rgba(0,212,255,0.25)]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Entrar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetMessages();
+                    setStep('register');
+                  }}
+                  className={`min-h-[42px] rounded-xl font-display text-xs sm:text-sm font-extrabold uppercase tracking-wide transition-all ${
+                    step === 'register'
+                      ? 'bg-[#122042]/90 text-white border border-[#00D4FF]/80 shadow-[0_0_14px_rgba(0,212,255,0.25)]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Criar conta
+                </button>
               </div>
+            )}
 
-              {info && (
-                <p className="text-xs font-bold text-[#065F46] bg-[#ECFDF5] border-2 border-[#6EE7B7] rounded-2xl px-3.5 py-2.5 flex items-center gap-2">
-                  <Check className="w-4 h-4 shrink-0 text-[#059669]" />
-                  <span>{info}</span>
-                </p>
-              )}
+            {/* 1. LOGIN */}
+            {step === 'login' && (
+              <form onSubmit={handleLogin} className="space-y-3">
+                <div className="space-y-0.5 text-center">
+                  <h1 className="text-lg font-extrabold text-white tracking-tight">
+                    Entre para cantar
+                  </h1>
+                  <p className="text-[11px] font-medium text-slate-300">
+                    Acesse com seu usuário ou e-mail cadastrado.
+                  </p>
+                </div>
 
-              <div className="space-y-3">
-                <div>
-                  <label
-                    htmlFor="login-ident"
-                    className="block text-xs font-extrabold uppercase tracking-wide text-[#475569] mb-1.5"
-                  >
-                    Usuário ou e-mail
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="login-ident"
-                      type="text"
-                      required
-                      autoComplete="username"
-                      value={identifier}
-                      onChange={(e) => setIdentifier(e.target.value)}
-                      placeholder="ex: maria@email.com ou maria.cantora"
-                      className={inputClass}
-                    />
+                {info && (
+                  <p className="text-xs font-bold text-emerald-200 bg-emerald-950/70 border border-emerald-400/40 rounded-2xl px-3 py-2 flex items-center gap-2">
+                    <Check className="w-4 h-4 shrink-0 text-emerald-400" />
+                    <span>{info}</span>
+                  </p>
+                )}
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label
+                      htmlFor="login-ident"
+                      className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-200 mb-1"
+                    >
+                      Usuário ou e-mail
+                    </label>
+                    <div className="relative">
+                      <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="login-ident"
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={identifier}
+                        onChange={(e) => setIdentifier(e.target.value)}
+                        placeholder="ex: maria@email.com ou maria.cantora"
+                        className={inputClass}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label
+                        htmlFor="login-pass"
+                        className="text-[11px] font-extrabold uppercase tracking-wide text-slate-200"
+                      >
+                        Senha
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resetMessages();
+                          setStep('forgot_request');
+                        }}
+                        className="text-[11px] font-extrabold text-[#00D4FF] hover:text-cyan-200 hover:underline"
+                      >
+                        Esqueci minha senha
+                      </button>
+                    </div>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="login-pass"
+                        type="password"
+                        required
+                        minLength={4}
+                        autoComplete="current-password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Sua senha"
+                        className={inputClass}
+                      />
+                    </div>
                   </div>
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label
-                      htmlFor="login-pass"
-                      className="text-xs font-extrabold uppercase tracking-wide text-[#475569]"
-                    >
-                      Senha
-                    </label>
+                {error && (
+                  <p
+                    className="text-xs font-bold text-red-200 bg-red-950/65 border border-red-400/45 rounded-xl px-3 py-2"
+                    role="alert"
+                  >
+                    {error}
+                  </p>
+                )}
+
+                <Button3D
+                  type="submit"
+                  variant="neonBlue"
+                  size="lg"
+                  disabled={loading}
+                  className="w-full"
+                >
+                  <Mic2 className="w-5 h-5" />
+                  <span>{loading ? 'Abrindo palco...' : 'Subir no Palco'}</span>
+                </Button3D>
+
+                {bootstrap?.adminNeedsClaim && (
+                  <div className="pt-2.5 border-t border-white/10 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-300">
+                      Dono ({adminUsername})?
+                    </span>
                     <button
                       type="button"
                       onClick={() => {
                         resetMessages();
-                        setStep('forgot_request');
+                        setPassword('');
+                        setPasswordConfirm('');
+                        setStep('admin_claim');
                       }}
-                      className="text-xs font-extrabold text-[#0099CC] hover:underline"
+                      className="text-[11px] font-extrabold text-amber-300 hover:underline min-h-[34px] px-1"
                     >
-                      Esqueci minha senha
+                      Configurar senha Admin
                     </button>
                   </div>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="login-pass"
-                      type="password"
-                      required
-                      minLength={4}
-                      autoComplete="current-password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Sua senha"
-                      className={inputClass}
-                    />
+                )}
+              </form>
+            )}
+
+            {/* 2. REGISTER */}
+            {step === 'register' && (
+              <form onSubmit={handleRegister} className="space-y-3">
+                <div className="space-y-0.5 text-center">
+                  <h1 className="text-lg font-extrabold text-white">Crie sua conta grátis</h1>
+                  <p className="text-[11px] font-medium text-slate-300">
+                    Confirme seu e-mail para liberar {trialSongs} músicas gratuitas no palco.
+                  </p>
+                </div>
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label
+                      htmlFor="reg-user"
+                      className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-200 mb-1"
+                    >
+                      Nome de usuário
+                    </label>
+                    <div className="relative">
+                      <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="reg-user"
+                        type="text"
+                        required
+                        minLength={3}
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        placeholder="ex: joao.palco"
+                        className={inputClass}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reg-email"
+                      className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-200 mb-1"
+                    >
+                      E-mail válido
+                    </label>
+                    <div className="relative">
+                      <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="reg-email"
+                        type="email"
+                        required
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="voce@email.com"
+                        className={inputClass}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label
+                        htmlFor="reg-pass"
+                        className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-200 mb-1"
+                      >
+                        Senha
+                      </label>
+                      <input
+                        id="reg-pass"
+                        type="password"
+                        required
+                        minLength={6}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Mín. 6 díg."
+                        className={simpleInputClass}
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="reg-pass-confirm"
+                        className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-200 mb-1"
+                      >
+                        Confirmar
+                      </label>
+                      <input
+                        id="reg-pass-confirm"
+                        type="password"
+                        required
+                        minLength={6}
+                        value={passwordConfirm}
+                        onChange={(e) => setPasswordConfirm(e.target.value)}
+                        placeholder="Repita"
+                        className={simpleInputClass}
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              {error && (
-                <p className="text-xs font-bold text-[#DC2626] bg-[#FEF2F2] border-2 border-[#FECACA] rounded-xl px-3 py-2" role="alert">
-                  {error}
-                </p>
-              )}
-
-              <Button3D
-                type="submit"
-                variant="neonBlue"
-                size="lg"
-                disabled={loading}
-                className="w-full"
-              >
-                <Mic2 className="w-5 h-5" />
-                <span>{loading ? 'Abrindo palco...' : 'Subir no Palco'}</span>
-              </Button3D>
-
-              {bootstrap?.adminNeedsClaim && (
-                <div className="pt-3 border-t-2 border-[#F1F5F9] flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-[#64748B]">
-                    Dono do app ({adminUsername})?
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      resetMessages();
-                      setPassword('');
-                      setPasswordConfirm('');
-                      setStep('admin_claim');
-                    }}
-                    className="text-xs font-extrabold text-[#D97706] hover:underline min-h-[36px] px-1"
+                {error && (
+                  <p
+                    className="text-xs font-bold text-red-200 bg-red-950/65 border border-red-400/45 rounded-xl px-3 py-2"
+                    role="alert"
                   >
-                    Configurar senha Admin
-                  </button>
+                    {error}
+                  </p>
+                )}
+
+                <Button3D
+                  type="submit"
+                  variant="neonBlue"
+                  size="lg"
+                  disabled={loading}
+                  className="w-full"
+                >
+                  <span>{loading ? 'Enviando código...' : 'Criar conta grátis'}</span>
+                  <ArrowRight className="w-4 h-4" />
+                </Button3D>
+              </form>
+            )}
+
+            {/* 3. VERIFY EMAIL */}
+            {step === 'verify_email' && (
+              <form onSubmit={handleVerifyEmail} className="space-y-3.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetMessages();
+                    setStep('login');
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-white min-h-[34px]"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Voltar ao login</span>
+                </button>
+
+                <div className="space-y-1">
+                  <h2 className="text-lg font-extrabold text-white">Confirme seu e-mail</h2>
+                  <p className="text-xs font-medium text-slate-300">
+                    Digite os 6 dígitos enviados para{' '}
+                    <span className="text-white font-bold">{email}</span>.
+                  </p>
                 </div>
-              )}
-            </form>
-          )}
 
-          {/* 2. REGISTER */}
-          {step === 'register' && (
-            <form onSubmit={handleRegister} className="space-y-4">
-              <div className="space-y-0.5">
-                <h1 className="text-xl font-extrabold text-[#0F172A]">Crie sua conta grátis</h1>
-                <p className="text-xs font-medium text-[#475569]">
-                  Confirme seu e-mail para liberar {trialSongs} músicas gratuitas no palco.
-                </p>
-              </div>
+                {info && <p className="text-xs text-emerald-300 font-bold">{info}</p>}
 
-              <div className="space-y-3">
-                <div>
-                  <label
-                    htmlFor="reg-user"
-                    className="block text-xs font-extrabold uppercase tracking-wide text-[#475569] mb-1.5"
-                  >
-                    Nome de usuário
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="reg-user"
-                      type="text"
-                      required
-                      minLength={3}
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                      placeholder="ex: joao.palco"
-                      className={inputClass}
-                    />
+                {previewCode && (
+                  <div className="rounded-2xl bg-amber-950/70 border border-amber-400/50 p-3 flex items-center justify-between gap-3">
+                    <div className="text-xs text-amber-100">
+                      <span className="block font-extrabold">Código de confirmação:</span>
+                      <span>Sem servidor de e-mail ativo</span>
+                    </div>
+                    <span className="font-mono text-lg font-extrabold tracking-widest text-[#FFE600] tabular-nums">
+                      {previewCode}
+                    </span>
                   </div>
+                )}
+
+                <div>
+                  <label
+                    htmlFor="otp-input"
+                    className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-200 mb-1"
+                  >
+                    Código de 6 dígitos
+                  </label>
+                  <input
+                    id="otp-input"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    className="w-full h-13 px-4 rounded-2xl bg-[#050A18]/80 border border-cyan-400/30 font-mono text-2xl font-bold tracking-[0.4em] text-center text-white placeholder:text-slate-500 focus:outline-none focus:border-[#00D4FF]"
+                  />
+                </div>
+
+                {error && (
+                  <p className="text-xs font-bold text-red-300" role="alert">
+                    {error}
+                  </p>
+                )}
+
+                <Button3D
+                  type="submit"
+                  variant="neonBlue"
+                  size="lg"
+                  disabled={loading || otpCode.length !== 6}
+                  className="w-full"
+                >
+                  {loading ? 'Validando...' : `Liberar ${trialSongs} músicas grátis`}
+                </Button3D>
+
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleResendCode}
+                  className="w-full min-h-[40px] text-xs font-extrabold text-[#00D4FF] hover:text-cyan-200 hover:underline flex items-center justify-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Reenviar código de 6 dígitos</span>
+                </button>
+              </form>
+            )}
+
+            {/* 4A. FORGOT REQUEST */}
+            {step === 'forgot_request' && (
+              <form onSubmit={handleForgotRequest} className="space-y-3.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetMessages();
+                    setStep('login');
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-white min-h-[34px]"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Voltar ao login</span>
+                </button>
+
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1.5 text-amber-300 text-xs font-extrabold uppercase">
+                    <KeyRound className="w-4 h-4" />
+                    <span>Recuperação de conta</span>
+                  </div>
+                  <h2 className="text-lg font-extrabold text-white">Esqueci minha senha</h2>
+                  <p className="text-xs font-medium text-slate-300">
+                    Informe seu e-mail cadastrado para receber o código de redefinição.
+                  </p>
                 </div>
 
                 <div>
                   <label
-                    htmlFor="reg-email"
-                    className="block text-xs font-extrabold uppercase tracking-wide text-[#475569] mb-1.5"
+                    htmlFor="forgot-email"
+                    className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-200 mb-1"
                   >
-                    E-mail válido
+                    E-mail cadastrado
                   </label>
                   <div className="relative">
-                    <Mail className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
-                      id="reg-email"
+                      id="forgot-email"
                       type="email"
                       required
                       value={email}
@@ -489,365 +869,176 @@ export function LoginView({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label
-                      htmlFor="reg-pass"
-                      className="block text-xs font-extrabold uppercase tracking-wide text-[#475569] mb-1.5"
-                    >
-                      Senha
-                    </label>
-                    <input
-                      id="reg-pass"
-                      type="password"
-                      required
-                      minLength={6}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Mín. 6 díg."
-                      className={simpleInputClass}
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="reg-pass-confirm"
-                      className="block text-xs font-extrabold uppercase tracking-wide text-[#475569] mb-1.5"
-                    >
-                      Confirmar
-                    </label>
-                    <input
-                      id="reg-pass-confirm"
-                      type="password"
-                      required
-                      minLength={6}
-                      value={passwordConfirm}
-                      onChange={(e) => setPasswordConfirm(e.target.value)}
-                      placeholder="Repita"
-                      className={simpleInputClass}
-                    />
-                  </div>
-                </div>
-              </div>
+                {error && (
+                  <p className="text-xs font-bold text-red-300" role="alert">
+                    {error}
+                  </p>
+                )}
 
-              {error && (
-                <p className="text-xs font-bold text-[#DC2626] bg-[#FEF2F2] border-2 border-[#FECACA] rounded-xl px-3 py-2" role="alert">
-                  {error}
-                </p>
-              )}
-
-              <Button3D
-                type="submit"
-                variant="neonBlue"
-                size="lg"
-                disabled={loading}
-                className="w-full"
-              >
-                <span>{loading ? 'Enviando código...' : 'Criar conta grátis'}</span>
-                <ArrowRight className="w-4 h-4" />
-              </Button3D>
-            </form>
-          )}
-
-          {/* 3. VERIFY EMAIL */}
-          {step === 'verify_email' && (
-            <form onSubmit={handleVerifyEmail} className="space-y-4">
-              <button
-                type="button"
-                onClick={() => {
-                  resetMessages();
-                  setStep('login');
-                }}
-                className="inline-flex items-center gap-1.5 text-xs font-bold text-[#475569] hover:text-[#0F172A] min-h-[36px]"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Voltar ao login</span>
-              </button>
-
-              <div className="space-y-1">
-                <h2 className="text-xl font-extrabold text-[#0F172A]">Confirme seu e-mail</h2>
-                <p className="text-xs font-medium text-[#475569]">
-                  Digite os 6 dígitos enviados para{' '}
-                  <span className="text-[#0F172A] font-bold">{email}</span>.
-                </p>
-              </div>
-
-              {info && <p className="text-xs text-[#059669] font-bold">{info}</p>}
-
-              {previewCode && (
-                <div className="rounded-2xl bg-[#FFFBEB] border-2 border-[#FDE68A] p-3.5 flex items-center justify-between gap-3">
-                  <div className="text-xs text-[#92400E]">
-                    <span className="block font-extrabold">Código de confirmação:</span>
-                    <span>Sem servidor de e-mail ativo</span>
-                  </div>
-                  <span className="font-mono text-lg font-extrabold tracking-widest text-[#0F172A] tabular-nums">
-                    {previewCode}
-                  </span>
-                </div>
-              )}
-
-              <div>
-                <label
-                  htmlFor="otp-input"
-                  className="block text-xs font-extrabold uppercase tracking-wide text-[#475569] mb-1.5"
-                >
-                  Código de 6 dígitos
-                </label>
-                <input
-                  id="otp-input"
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  required
-                  value={otpCode}
-                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="000000"
-                  className="w-full h-14 px-4 rounded-2xl bg-[#F8FAFC] border-2 border-[#E2E8F0] font-mono text-2xl font-bold tracking-[0.45em] text-center text-[#0F172A] placeholder:text-[#CBD5E1] focus:outline-none focus:border-[#00D4FF]"
-                />
-              </div>
-
-              {error && (
-                <p className="text-xs font-bold text-[#DC2626]" role="alert">
-                  {error}
-                </p>
-              )}
-
-              <Button3D
-                type="submit"
-                variant="neonBlue"
-                size="lg"
-                disabled={loading || otpCode.length !== 6}
-                className="w-full"
-              >
-                {loading ? 'Validando...' : `Liberar ${trialSongs} músicas grátis`}
-              </Button3D>
-
-              <button
-                type="button"
-                disabled={loading}
-                onClick={handleResendCode}
-                className="w-full min-h-[42px] text-xs font-extrabold text-[#0099CC] hover:underline flex items-center justify-center gap-1.5"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Reenviar código de 6 dígitos</span>
-              </button>
-            </form>
-          )}
-
-          {/* 4A. FORGOT REQUEST */}
-          {step === 'forgot_request' && (
-            <form onSubmit={handleForgotRequest} className="space-y-4">
-              <button
-                type="button"
-                onClick={() => {
-                  resetMessages();
-                  setStep('login');
-                }}
-                className="inline-flex items-center gap-1.5 text-xs font-bold text-[#475569] hover:text-[#0F172A] min-h-[36px]"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Voltar ao login</span>
-              </button>
-
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[#D97706] text-xs font-extrabold uppercase">
-                  <KeyRound className="w-4 h-4" />
-                  <span>Recuperação de conta</span>
-                </div>
-                <h2 className="text-xl font-extrabold text-[#0F172A]">Esqueci minha senha</h2>
-                <p className="text-xs font-medium text-[#475569]">
-                  Informe seu e-mail cadastrado para receber o código de redefinição.
-                </p>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="forgot-email"
-                  className="block text-xs font-extrabold uppercase tracking-wide text-[#475569] mb-1.5"
-                >
-                  E-mail cadastrado
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="forgot-email"
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="voce@email.com"
-                    className={inputClass}
-                  />
-                </div>
-              </div>
-
-              {error && (
-                <p className="text-xs font-bold text-[#DC2626]" role="alert">
-                  {error}
-                </p>
-              )}
-
-              <Button3D type="submit" variant="neonBlue" size="lg" disabled={loading} className="w-full">
-                {loading ? 'Enviando...' : 'Enviar código'}
-              </Button3D>
-            </form>
-          )}
-
-          {/* 4B. FORGOT RESET */}
-          {step === 'forgot_reset' && (
-            <form onSubmit={handleForgotReset} className="space-y-4">
-              <button
-                type="button"
-                onClick={() => {
-                  resetMessages();
-                  setStep('forgot_request');
-                }}
-                className="inline-flex items-center gap-1.5 text-xs font-bold text-[#475569] hover:text-[#0F172A] min-h-[36px]"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Trocar e-mail</span>
-              </button>
-
-              <div className="space-y-1">
-                <h2 className="text-xl font-extrabold text-[#0F172A]">Nova senha</h2>
-                <p className="text-xs font-medium text-[#475569]">
-                  Código enviado para <span className="font-bold text-[#0F172A]">{email}</span>.
-                </p>
-              </div>
-
-              {info && <p className="text-xs text-[#059669] font-bold">{info}</p>}
-
-              {previewCode && (
-                <div className="rounded-2xl bg-[#FFFBEB] border-2 border-[#FDE68A] p-3 flex items-center justify-between gap-3">
-                  <span className="text-xs font-bold text-[#92400E]">Código de recuperação:</span>
-                  <span className="font-mono text-lg font-extrabold tracking-widest text-[#0F172A] tabular-nums">
-                    {previewCode}
-                  </span>
-                </div>
-              )}
-
-              <div className="space-y-3">
-                <input
-                  id="reset-otp"
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  required
-                  value={otpCode}
-                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="Código 6 dígitos"
-                  className="w-full h-12 px-4 rounded-2xl bg-[#F8FAFC] border-2 border-[#E2E8F0] font-mono text-lg tracking-[0.35em] text-center text-[#0F172A] focus:outline-none focus:border-[#00D4FF]"
-                />
-                <input
-                  id="reset-pass"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Nova senha (mín. 6 caracteres)"
-                  className={simpleInputClass}
-                />
-                <input
-                  id="reset-pass-confirm"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={passwordConfirm}
-                  onChange={(e) => setPasswordConfirm(e.target.value)}
-                  placeholder="Confirmar nova senha"
-                  className={simpleInputClass}
-                />
-              </div>
-
-              {error && (
-                <p className="text-xs font-bold text-[#DC2626]" role="alert">
-                  {error}
-                </p>
-              )}
-
-              <Button3D
-                type="submit"
-                variant="neonBlue"
-                size="lg"
-                disabled={loading || otpCode.length !== 6}
-                className="w-full"
-              >
-                {loading ? 'Salvando...' : 'Salvar nova senha'}
-              </Button3D>
-            </form>
-          )}
-
-          {/* 5. ADMIN CLAIM */}
-          {step === 'admin_claim' && (
-            <form onSubmit={handleAdminClaim} className="space-y-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-1.5 text-[#D97706] text-xs font-extrabold uppercase">
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>Primeiro acesso administrativo</span>
-                </div>
-                <h2 className="text-xl font-extrabold text-[#0F172A]">
-                  Senha de {adminUsername}
-                </h2>
-                <p className="text-xs font-medium text-[#475569]">
-                  Defina sua senha exclusiva admin para liberar o painel de controle.
-                </p>
-              </div>
-
-              <div className="space-y-3">
-                <input
-                  id="admin-pass"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Nova senha admin (mín. 6 caracteres)"
-                  className={simpleInputClass}
-                />
-                <input
-                  id="admin-pass-confirm"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={passwordConfirm}
-                  onChange={(e) => setPasswordConfirm(e.target.value)}
-                  placeholder="Confirmar senha"
-                  className={simpleInputClass}
-                />
-              </div>
-
-              {error && (
-                <p className="text-xs font-bold text-[#DC2626]" role="alert">
-                  {error}
-                </p>
-              )}
-
-              <div className="space-y-2 pt-1">
                 <Button3D type="submit" variant="neonBlue" size="lg" disabled={loading} className="w-full">
-                  <span>{loading ? 'Salvando...' : 'Ativar conta admin'}</span>
-                  <ArrowRight className="w-4 h-4" />
+                  {loading ? 'Enviando...' : 'Enviar código'}
                 </Button3D>
+              </form>
+            )}
+
+            {/* 4B. FORGOT RESET */}
+            {step === 'forgot_reset' && (
+              <form onSubmit={handleForgotReset} className="space-y-3.5">
                 <button
                   type="button"
                   onClick={() => {
                     resetMessages();
-                    setStep('login');
+                    setStep('forgot_request');
                   }}
-                  className="w-full min-h-[40px] text-xs font-bold text-[#64748B] hover:text-[#0F172A]"
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-white min-h-[34px]"
                 >
-                  Voltar para entrada comum
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Trocar e-mail</span>
                 </button>
-              </div>
-            </form>
-          )}
-        </GamifiedCard>
-        </div>
 
-        {/* Quiet Pricing Metadata Footer */}
-        <p className="text-center text-xs font-semibold text-[#64748B]">
-          <span className="text-[#D97706] font-extrabold">{trialSongs} músicas grátis</span> · Mensal R${' '}
-          {priceBrl.toFixed(2).replace('.', ',')} · Anual R$ {annualMonthlyBrl.toFixed(2).replace('.', ',')}/mês
-        </p>
+                <div className="space-y-1">
+                  <h2 className="text-lg font-extrabold text-white">Nova senha</h2>
+                  <p className="text-xs font-medium text-slate-300">
+                    Código enviado para <span className="font-bold text-white">{email}</span>.
+                  </p>
+                </div>
+
+                {info && <p className="text-xs text-emerald-300 font-bold">{info}</p>}
+
+                {previewCode && (
+                  <div className="rounded-2xl bg-amber-950/70 border border-amber-400/50 p-3 flex items-center justify-between gap-3">
+                    <span className="text-xs font-bold text-amber-100">Código de recuperação:</span>
+                    <span className="font-mono text-lg font-extrabold tracking-widest text-[#FFE600] tabular-nums">
+                      {previewCode}
+                    </span>
+                  </div>
+                )}
+
+                <div className="space-y-2.5">
+                  <input
+                    id="reset-otp"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    value={otpCode}
+                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="Código 6 dígitos"
+                    className="w-full h-11 px-4 rounded-2xl bg-[#050A18]/80 border border-cyan-400/30 font-mono text-lg tracking-[0.35em] text-center text-white placeholder:text-slate-500 focus:outline-none focus:border-[#00D4FF]"
+                  />
+                  <input
+                    id="reset-pass"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Nova senha (mín. 6 caracteres)"
+                    className={simpleInputClass}
+                  />
+                  <input
+                    id="reset-pass-confirm"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={passwordConfirm}
+                    onChange={(e) => setPasswordConfirm(e.target.value)}
+                    placeholder="Confirmar nova senha"
+                    className={simpleInputClass}
+                  />
+                </div>
+
+                {error && (
+                  <p className="text-xs font-bold text-red-300" role="alert">
+                    {error}
+                  </p>
+                )}
+
+                <Button3D
+                  type="submit"
+                  variant="neonBlue"
+                  size="lg"
+                  disabled={loading || otpCode.length !== 6}
+                  className="w-full"
+                >
+                  {loading ? 'Salvando...' : 'Salvar nova senha'}
+                </Button3D>
+              </form>
+            )}
+
+            {/* 5. ADMIN CLAIM */}
+            {step === 'admin_claim' && (
+              <form onSubmit={handleAdminClaim} className="space-y-3.5">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1.5 text-amber-300 text-xs font-extrabold uppercase">
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Primeiro acesso administrativo</span>
+                  </div>
+                  <h2 className="text-lg font-extrabold text-white">
+                    Senha de {adminUsername}
+                  </h2>
+                  <p className="text-xs font-medium text-slate-300">
+                    Defina sua senha exclusiva admin para liberar o painel de controle.
+                  </p>
+                </div>
+
+                <div className="space-y-2.5">
+                  <input
+                    id="admin-pass"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Nova senha admin (mín. 6 caracteres)"
+                    className={simpleInputClass}
+                  />
+                  <input
+                    id="admin-pass-confirm"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={passwordConfirm}
+                    onChange={(e) => setPasswordConfirm(e.target.value)}
+                    placeholder="Confirmar senha"
+                    className={simpleInputClass}
+                  />
+                </div>
+
+                {error && (
+                  <p className="text-xs font-bold text-red-300" role="alert">
+                    {error}
+                  </p>
+                )}
+
+                <div className="space-y-2 pt-1">
+                  <Button3D type="submit" variant="neonBlue" size="lg" disabled={loading} className="w-full">
+                    <span>{loading ? 'Salvando...' : 'Ativar conta admin'}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </Button3D>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetMessages();
+                      setStep('login');
+                    }}
+                    className="w-full min-h-[38px] text-xs font-bold text-slate-300 hover:text-white"
+                  >
+                    Voltar para entrada comum
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+
+          {/* Rodapé discreto de planos sem bloquear toques no cenário */}
+          {!loungeCompact && (
+            <p className="pointer-events-none text-center text-[11px] font-semibold text-slate-300/85 drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)]">
+              <span className="text-[#FFE600] font-extrabold">{trialSongs} músicas grátis</span> · Mensal R${' '}
+              {priceBrl.toFixed(2).replace('.', ',')} · Anual R$ {annualMonthlyBrl.toFixed(2).replace('.', ',')}/mês
+            </p>
+          )}
+        </div>
       </div>
     </div>
   );

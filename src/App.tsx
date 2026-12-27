@@ -152,6 +152,7 @@ export default function App() {
   const [showMediaModal, setShowMediaModal] = useState(false);
   const [showAndroidModal, setShowAndroidModal] = useState(false);
   const [showIntro, setShowIntro] = useState(true);
+  const [introRevealSignal, setIntroRevealSignal] = useState(0);
   const [tvStatus, setTvStatus] = useState<TvConnectionStatus>('disconnected');
   const [tvStatusDetail, setTvStatusDetail] = useState<string | undefined>(undefined);
   const [customMedia, setCustomMedia] = useState<Partial<Record<CustomMediaSlot, string>>>({});
@@ -440,15 +441,6 @@ export default function App() {
   };
 
   if (!session) {
-    if (showIntro) {
-      return (
-        <IntroSplash
-          customMedia={customMedia}
-          onFinish={() => setShowIntro(false)}
-        />
-      );
-    }
-
     return (
       <>
         <LoginView
@@ -461,7 +453,15 @@ export default function App() {
           }}
           onOpenAndroidInstall={() => setShowAndroidModal(true)}
           onReplayIntro={() => setShowIntro(true)}
+          revealSignal={introRevealSignal}
         />
+        {showIntro && (
+          <IntroSplash
+            customMedia={customMedia}
+            onStartFadeOut={() => setIntroRevealSignal((n) => n + 1)}
+            onFinish={() => setShowIntro(false)}
+          />
+        )}
         <AndroidInstallModal
           open={showAndroidModal}
           onClose={() => setShowAndroidModal(false)}
