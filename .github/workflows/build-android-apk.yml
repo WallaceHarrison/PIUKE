@@ -3,6 +3,9 @@ name: Build PiuKê Android APK
 on:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - 'android-apk/**'
+      - 'README.md'
   workflow_dispatch:
 
 permissions:
@@ -101,13 +104,11 @@ jobs:
               target = os.path.join(res_dir, folder)
               os.makedirs(target, exist_ok=True)
 
-              # Legacy square launcher icon on Ice-White canvas
               bg = Image.new("RGBA", (legacy_px, legacy_px), (244, 247, 250, 255))
               resized_any = icon_any.resize((legacy_px, legacy_px), Image.Resampling.LANCZOS)
               bg.paste(resized_any, (0, 0), resized_any)
               bg.save(os.path.join(target, "ic_launcher.png"), "PNG")
 
-              # Round launcher icon
               round_img = Image.new("RGBA", (legacy_px, legacy_px), (0, 0, 0, 0))
               mask = Image.new("L", (legacy_px, legacy_px), 0)
               draw = ImageDraw.Draw(mask)
@@ -115,7 +116,6 @@ jobs:
               round_img.paste(bg, (0, 0), mask)
               round_img.save(os.path.join(target, "ic_launcher_round.png"), "PNG")
 
-              # Adaptive icon foreground (uses padded maskable art)
               fg_img = icon_mask.resize((fg_px, fg_px), Image.Resampling.LANCZOS)
               fg_img.save(os.path.join(target, "ic_launcher_foreground.png"), "PNG")
 
@@ -134,6 +134,19 @@ jobs:
           ./gradlew assembleDebug
           mkdir -p ../release-assets
           cp app/build/outputs/apk/debug/app-debug.apk ../release-assets/PiuKe-Android.apk
+
+      - name: Save PiuKe-Android.apk into android-apk folder
+        run: |
+          mkdir -p android-apk
+          cp release-assets/PiuKe-Android.apk android-apk/PiuKe-Android.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add android-apk/PiuKe-Android.apk
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: atualiza PiuKe-Android.apk na pasta android-apk [skip ci]"
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
 
       - name: Publish PiuKê APK to GitHub Releases
         uses: softprops/action-gh-release@v2
