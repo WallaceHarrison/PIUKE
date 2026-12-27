@@ -1,0 +1,6 @@
+{
+  "name": "PiuKê",
+  "description": "Aplicativo de karaokê mobile-first com separação vocal local em fatias de 15s, pontuação imparcial YIN, letras sincronizadas e jurado Gemini.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

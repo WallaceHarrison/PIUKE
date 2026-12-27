@@ -1,0 +1,1796 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Flag,
+  Mic,
+  MicOff,
+  Pause,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  Tv,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  Difficulty,
+  DIFFICULTY_LABELS,
+  getReactionForScore,
+} from '../config/piukeConfig';
+import {
+  getCachedTrack,
+  processAudioInChunks,
+  ProcessedChunk,
+  SeparationProgress,
+  setCachedTrack,
+} from '../utils/audioSeparator';
+import { DemoSongDefinition, synthesizeDemoAudioBuffer } from '../utils/demoTracks';
+import { LyricLine } from '../utils/lrclib';
+import {
+  createDualVocalChain,
+  VocalChainControls,
+} from '../utils/vocalAudioChain';
+import {
+  computeKaraokeScore,
+  computeYoutubeMicScore,
+  detectPitchYIN,
+  freqToMidi,
+  PitchFrame,
+  ScoreBreakdown,
+} from '../utils/yinPitch';
+import {
+  AutoSyncState,
+  calibrateWithOneTap,
+  computeKaraokeVisualCue,
+  resolveAutomaticSync,
+  SmoothMediaClock,
+} from '../services/autoSyncService';
+import { TvBridgeClient, TvConnectionStatus } from '../services/tvSync';
+import { CustomMediaSlot } from '../utils/customMediaStore';
+import { MelodyCanvas } from './MelodyCanvas';
+import { getReactionById, PiukeReactionCard } from './PiukeMascot';
+import { Button3D } from './ui/DuolingoPrimitives';
+
+export interface ActiveSongItem {
+  key: string;
+  title: string;
+  artist: string;
+  sourceType: 'demo' | 'file' | 'youtube';
+  demoTrack?: DemoSongDefinition;
+  file?: File;
+  youtubeVideoId?: string;
+  youtubeThumbnail?: string;
+  lyrics: LyricLine[];
+  durationSec?: number;
+  lrclibDurationSec?: number;
+}
+
+interface KaraokeStageProps {
+  song: ActiveSongItem;
+  authToken: string;
+  difficulty: Difficulty;
+  onDifficultyChange: (d: Difficulty) => void;
+  planSummaryText: string;
+  tvBridge: TvBridgeClient;
+  tvStatus: TvConnectionStatus;
+  onOpenTvModal: () => void;
+  customMedia: Partial<Record<CustomMediaSlot, string>>;
+  onExit: () => void;
+  onFinish: (score: ScoreBreakdown) => void;
+}
+
+interface YTPlayerInstance {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  destroy: () => void;
+}
+
+interface YTGlobal {
+  Player: new (
+    element: HTMLElement,
+    options: {
+      videoId: string;
+      width?: string | number;
+      height?: string | number;
+      playerVars?: Record<string, string | number>;
+      events?: {
+        onReady?: (ev: { target: YTPlayerInstance }) => void;
+        onStateChange?: (ev: { data: number; target: YTPlayerInstance }) => void;
+        onError?: (ev: { data: number }) => void;
+      };
+    }
+  ) => YTPlayerInstance;
+}
+
+declare global {
+  interface Window {
+    YT?: YTGlobal;
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+let ytApiPromise: Promise<YTGlobal> | null = null;
+
+function loadYouTubeIframeApi(): Promise<YTGlobal> {
+  if (typeof window !== 'undefined' && window.YT?.Player) {
+    return Promise.resolve(window.YT);
+  }
+  if (ytApiPromise) return ytApiPromise;
+
+  ytApiPromise = new Promise<YTGlobal>((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://www.youtube.com/iframe_api"]'
+    );
+    const prevCallback = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      if (prevCallback) prevCallback();
+      if (window.YT?.Player) {
+        resolve(window.YT);
+      } else {
+        reject(new Error('Player oficial do YouTube indisponível.'));
+      }
+    };
+
+    if (!existing) {
+      const script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      script.onerror = () => {
+        ytApiPromise = null;
+        reject(new Error('Não foi possível carregar o player do YouTube.'));
+      };
+      document.head.appendChild(script);
+    }
+
+    window.setTimeout(() => {
+      if (window.YT?.Player) {
+        resolve(window.YT);
+      }
+    }, 3500);
+  });
+
+  return ytApiPromise;
+}
+
+function formatClock(sec: number): string {
+  const clamped = Math.max(0, Math.floor(sec));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+async function detectInitialWirelessRisk(audioCtx: AudioContext): Promise<boolean> {
+  const extCtx = audioCtx as AudioContext & { outputLatency?: number };
+  const outputLatencyMs = (extCtx.outputLatency || 0) * 1000;
+  const baseLatencyMs = (audioCtx.baseLatency || 0) * 1000;
+  if (outputLatencyMs + baseLatencyMs > 90) return true;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.some(
+      (d) =>
+        d.kind === 'audiooutput' &&
+        /bluetooth|airpods|buds|jbl|headset|cast|tv/i.test(d.label)
+    );
+  } catch {
+    return false;
+  }
+}
+
+interface MixerModePrefs {
+  partyTvMode: boolean;
+  tvOffsetMs: number;
+  normalOffsetMs: number;
+}
+
+const MIXER_PREFS_STORAGE_KEY = 'piuke_mixer_prefs_v1';
+
+function loadMixerPrefs(): MixerModePrefs {
+  try {
+    const raw = localStorage.getItem(MIXER_PREFS_STORAGE_KEY);
+    if (!raw) {
+      return { partyTvMode: false, tvOffsetMs: 220, normalOffsetMs: 0 };
+    }
+    const parsed = JSON.parse(raw) as Partial<MixerModePrefs>;
+    return {
+      partyTvMode: Boolean(parsed.partyTvMode),
+      tvOffsetMs:
+        typeof parsed.tvOffsetMs === 'number' && Number.isFinite(parsed.tvOffsetMs)
+          ? Math.max(-300, Math.min(400, parsed.tvOffsetMs))
+          : 220,
+      normalOffsetMs:
+        typeof parsed.normalOffsetMs === 'number' && Number.isFinite(parsed.normalOffsetMs)
+          ? Math.max(-300, Math.min(400, parsed.normalOffsetMs))
+          : 0,
+    };
+  } catch {
+    return { partyTvMode: false, tvOffsetMs: 220, normalOffsetMs: 0 };
+  }
+}
+
+function saveMixerPrefs(prefs: MixerModePrefs): void {
+  try {
+    localStorage.setItem(MIXER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignora quota do localStorage
+  }
+}
+
+export function KaraokeStage({
+  song,
+  authToken,
+  difficulty,
+  onDifficultyChange,
+  planSummaryText,
+  tvBridge,
+  tvStatus,
+  onOpenTvModal,
+  customMedia,
+  onExit,
+  onFinish,
+}: KaraokeStageProps) {
+  const isYoutube = song.sourceType === 'youtube' && Boolean(song.youtubeVideoId);
+
+  const [stagePhase, setStagePhase] = useState<'preparing' | 'ready' | 'error'>(
+    isYoutube ? 'ready' : 'preparing'
+  );
+  const [prepError, setPrepError] = useState<string | null>(null);
+  const [ytReady, setYtReady] = useState(false);
+  const [ytEmbedError, setYtEmbedError] = useState<string | null>(null);
+  const [sepProgress, setSepProgress] = useState<SeparationProgress | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [smoothClockSec, setSmoothClockSec] = useState(0);
+  const [durationSec, setDurationSec] = useState(song.durationSec || (isYoutube ? 210 : 34));
+  const [liveScore, setLiveScore] = useState<ScoreBreakdown>({
+    total: 0,
+    pitchAccuracy: 0,
+    rhythmPresence: 0,
+    stability: 0,
+  });
+
+  // Auto-Sync determinístico (Memória Coletiva Backend + LocalStorage + Heurística de Duração + 1 Toque)
+  const [syncState, setSyncState] = useState<AutoSyncState>({
+    videoId: isYoutube ? song.youtubeVideoId || null : null,
+    offsetSec: 0,
+    source: isYoutube ? 'duration-heuristic' : 'local-onnx-exact',
+    confidenceSamples: isYoutube ? 0 : 999,
+    preferVideoNativeLyrics: false,
+    needsOneTapPrompt: false,
+  });
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+
+  const initialMixerPrefs = useMemo(() => loadMixerPrefs(), []);
+
+  const [lyricOffsetSec, setLyricOffsetSec] = useState(0);
+  const [partyTvMode, setPartyTvMode] = useState<boolean>(initialMixerPrefs.partyTvMode);
+  const [savedTvOffsetMs, setSavedTvOffsetMs] = useState<number>(initialMixerPrefs.tvOffsetMs);
+  const [savedNormalOffsetMs, setSavedNormalOffsetMs] = useState<number>(
+    initialMixerPrefs.normalOffsetMs
+  );
+  const [micOffsetMs, setMicOffsetMs] = useState<number>(
+    initialMixerPrefs.partyTvMode
+      ? initialMixerPrefs.tvOffsetMs
+      : initialMixerPrefs.normalOffsetMs
+  );
+  const [showCalibration, setShowCalibration] = useState(false);
+
+  // Cadeia Vocal Dupla (Ramo A seco p/ YIN + Ramo B Noise Gate + Limiter + Eco limitado a 35%)
+  const [voiceMonitorEnabled, setVoiceMonitorEnabled] = useState(true);
+  const [voiceVolume, setVoiceVolume] = useState(initialMixerPrefs.partyTvMode ? 0.5 : 0.85);
+  const [echoAmount, setEchoAmount] = useState(initialMixerPrefs.partyTvMode ? 0 : 0.15);
+  const [latencyWarning, setLatencyWarning] = useState<string | null>(null);
+
+  const [micState, setMicState] = useState<'idle' | 'active' | 'denied'>('idle');
+  const [micLevelPct, setMicLevelPct] = useState(0);
+  const [currentSingerMidi, setCurrentSingerMidi] = useState<number | null>(null);
+  const [referenceTrack, setReferenceTrack] = useState<PitchFrame[]>([]);
+  const [replayedNotice, setReplayedNotice] = useState(false);
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const vocalChainRef = useRef<VocalChainControls | null>(null);
+  const smoothClockRef = useRef<SmoothMediaClock>(new SmoothMediaClock());
+
+  const chunksRef = useRef<ProcessedChunk[]>([]);
+  const scheduledChunkIndicesRef = useRef<Set<number>>(new Set());
+  const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  const referenceTrackRef = useRef<PitchFrame[]>([]);
+  const singerSamplesRef = useRef<PitchFrame[]>([]);
+
+  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+
+  const playbackOffsetRef = useRef(0);
+  const ctxStartTimeRef = useRef(0);
+  const currentTimeRef = useRef(0);
+  const isPlayingRef = useRef(false);
+  const durationRef = useRef(durationSec);
+  const difficultyRef = useRef(difficulty);
+  const micOffsetMsRef = useRef(micOffsetMs);
+  const partyTvModeRef = useRef(partyTvMode);
+  const voiceVolumeRef = useRef(voiceVolume);
+  const echoAmountRef = useRef(echoAmount);
+
+  const micTimeBufRef = useRef<Float32Array<ArrayBuffer> | null>(null);
+  const lastSampleTimeRef = useRef(-1);
+  const lastScoreUpdateRef = useRef(0);
+  const lastSentLyricIdxRef = useRef(-1);
+  const lastTvLyricPushRef = useRef(0);
+  const finishedRef = useRef(false);
+
+  // Resolve sincronia automática determinística ao abrir a música (ZERO Gemini!)
+  useEffect(() => {
+    let cancelled = false;
+    setSyncNotice(null);
+
+    resolveAutomaticSync({
+      mode: isYoutube ? 'youtube' : 'local',
+      videoId: song.youtubeVideoId ?? null,
+      youtubeDurationSec: song.durationSec ?? null,
+      lrclibDurationSec: song.lrclibDurationSec ?? null,
+    }).then((resolved) => {
+      if (!cancelled) {
+        setSyncState(resolved);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isYoutube, song.durationSec, song.lrclibDurationSec, song.youtubeVideoId]);
+
+  const lyricTimesSec = useMemo(
+    () => song.lyrics.map((l) => l.timeSec),
+    [song.lyrics]
+  );
+  const lyricTimesRef = useRef<number[]>(lyricTimesSec);
+
+  useEffect(() => {
+    lyricTimesRef.current = lyricTimesSec;
+  }, [lyricTimesSec]);
+
+  useEffect(() => {
+    difficultyRef.current = difficulty;
+  }, [difficulty]);
+
+  useEffect(() => {
+    micOffsetMsRef.current = micOffsetMs;
+  }, [micOffsetMs]);
+
+  useEffect(() => {
+    durationRef.current = durationSec;
+  }, [durationSec]);
+
+  useEffect(() => {
+    partyTvModeRef.current = partyTvMode;
+    saveMixerPrefs({
+      partyTvMode,
+      tvOffsetMs: savedTvOffsetMs,
+      normalOffsetMs: savedNormalOffsetMs,
+    });
+  }, [partyTvMode, savedTvOffsetMs, savedNormalOffsetMs]);
+
+  useEffect(() => {
+    voiceVolumeRef.current = voiceVolume;
+  }, [voiceVolume]);
+
+  useEffect(() => {
+    echoAmountRef.current = echoAmount;
+  }, [echoAmount]);
+
+  // Aplica controles do Mixer na cadeia vocal dupla em tempo real
+  useEffect(() => {
+    vocalChainRef.current?.setMonitorEnabled(voiceMonitorEnabled);
+  }, [voiceMonitorEnabled]);
+
+  useEffect(() => {
+    vocalChainRef.current?.setMicVolume(voiceVolume);
+  }, [voiceVolume]);
+
+  useEffect(() => {
+    vocalChainRef.current?.setEchoAmount(echoAmount);
+  }, [echoAmount]);
+
+  useEffect(() => {
+    vocalChainRef.current?.setGateThreshold(partyTvMode ? 0.032 : 0.018);
+  }, [partyTvMode]);
+
+  const stopScheduledAudio = useCallback(() => {
+    for (const node of activeSourcesRef.current) {
+      try {
+        node.onended = null;
+        node.stop();
+        node.disconnect();
+      } catch {
+        // node already stopped
+      }
+    }
+    activeSourcesRef.current = [];
+    scheduledChunkIndicesRef.current.clear();
+  }, []);
+
+  const stopMicrophone = useCallback(() => {
+    if (vocalChainRef.current) {
+      vocalChainRef.current.destroy();
+      vocalChainRef.current = null;
+    }
+    micTimeBufRef.current = null;
+  }, []);
+
+  const initMicrophone = useCallback(async () => {
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    if (vocalChainRef.current) {
+      setMicState('active');
+      return;
+    }
+    try {
+      const isParty = partyTvModeRef.current;
+      // No Modo TV/Festa mantém Voz no som ON; no modo normal inicia OFF se detectar Bluetooth/TV sem fio
+      const wirelessRisk = await detectInitialWirelessRisk(ctx);
+      const initialMonitor = isParty ? true : !wirelessRisk;
+      const chain = await createDualVocalChain(ctx, initialMonitor);
+      vocalChainRef.current = chain;
+      micTimeBufRef.current = new Float32Array(
+        new ArrayBuffer(chain.analyserDryForYin.fftSize * 4)
+      );
+
+      setVoiceMonitorEnabled(initialMonitor);
+      chain.setMicVolume(voiceVolumeRef.current);
+      chain.setEchoAmount(echoAmountRef.current);
+      chain.setGateThreshold(isParty ? 0.032 : 0.018);
+      setMicState('active');
+
+      const warning = await chain.getLatencyWarning();
+      setLatencyWarning(warning);
+    } catch {
+      setMicState('denied');
+    }
+  }, []);
+
+  const handleTogglePartyTvMode = useCallback(async () => {
+    const nextPartyMode = !partyTvMode;
+    setPartyTvMode(nextPartyMode);
+    partyTvModeRef.current = nextPartyMode;
+
+    if (nextPartyMode) {
+      audioCtxRef.current?.resume().catch(() => {});
+      setVoiceMonitorEnabled(true);
+      setEchoAmount(0);
+      setVoiceVolume(0.5);
+      setMicOffsetMs(savedTvOffsetMs);
+
+      if (!vocalChainRef.current) {
+        await initMicrophone();
+      }
+      if (vocalChainRef.current) {
+        vocalChainRef.current.setMonitorEnabled(true);
+        vocalChainRef.current.setEchoAmount(0);
+        vocalChainRef.current.setMicVolume(0.5);
+        vocalChainRef.current.setGateThreshold(0.032);
+        const warn = await vocalChainRef.current.getLatencyWarning();
+        setLatencyWarning(warn);
+      }
+    } else {
+      setEchoAmount(0.15);
+      setVoiceVolume(0.85);
+      setMicOffsetMs(savedNormalOffsetMs);
+      if (vocalChainRef.current) {
+        vocalChainRef.current.setEchoAmount(0.15);
+        vocalChainRef.current.setMicVolume(0.85);
+        vocalChainRef.current.setGateThreshold(0.018);
+      }
+    }
+  }, [initMicrophone, partyTvMode, savedNormalOffsetMs, savedTvOffsetMs]);
+
+  const handleMicOffsetChange = useCallback(
+    (nextMs: number) => {
+      const clamped = Math.max(-300, Math.min(400, nextMs));
+      setMicOffsetMs(clamped);
+      if (partyTvMode) {
+        setSavedTvOffsetMs(clamped);
+      } else {
+        setSavedNormalOffsetMs(clamped);
+      }
+    },
+    [partyTvMode]
+  );
+
+  const handleToggleVoiceMonitor = useCallback(async () => {
+    const next = !voiceMonitorEnabled;
+    setVoiceMonitorEnabled(next);
+    audioCtxRef.current?.resume().catch(() => {});
+
+    if (next) {
+      if (!vocalChainRef.current) {
+        await initMicrophone();
+      }
+      if (vocalChainRef.current) {
+        vocalChainRef.current.setMonitorEnabled(true);
+        const warn = await vocalChainRef.current.getLatencyWarning();
+        setLatencyWarning(warn);
+      }
+    } else {
+      vocalChainRef.current?.setMonitorEnabled(false);
+    }
+  }, [initMicrophone, voiceMonitorEnabled]);
+
+  const handleOneTapCalibrate = useCallback(async () => {
+    if (!song.youtubeVideoId) return;
+    const nowSec = smoothClockRef.current.getTimeSec();
+    const updated = await calibrateWithOneTap({
+      videoId: song.youtubeVideoId,
+      trackSignature: `${song.artist} - ${song.title}`.trim(),
+      currentVideoTimeSec: nowSec,
+      lyrics: song.lyrics,
+      hasBurnedLyrics: false,
+      token: authToken,
+    });
+    setSyncState(updated);
+    setLyricOffsetSec(0);
+    setSyncNotice('Sincronia calibrada e salva para as próximas vezes!');
+    window.setTimeout(() => setSyncNotice(null), 3200);
+  }, [authToken, song.artist, song.lyrics, song.title, song.youtubeVideoId]);
+
+  const handlePreferNativeVideoLyrics = useCallback(async () => {
+    if (!song.youtubeVideoId) {
+      setSyncState((prev) => ({
+        ...prev,
+        preferVideoNativeLyrics: true,
+        needsOneTapPrompt: false,
+      }));
+      return;
+    }
+    const updated = await calibrateWithOneTap({
+      videoId: song.youtubeVideoId,
+      trackSignature: `${song.artist} - ${song.title}`.trim(),
+      currentVideoTimeSec: smoothClockRef.current.getTimeSec(),
+      lyrics: song.lyrics,
+      hasBurnedLyrics: true,
+      token: authToken,
+    });
+    setSyncState({ ...updated, preferVideoNativeLyrics: true, needsOneTapPrompt: false });
+    setSyncNotice('Usando a letra nativa do vídeo do YouTube.');
+    window.setTimeout(() => setSyncNotice(null), 3000);
+  }, [authToken, song.artist, song.lyrics, song.title, song.youtubeVideoId]);
+
+  const scheduleReadyChunks = useCallback(() => {
+    const ctx = audioCtxRef.current;
+    if (!ctx || !isPlayingRef.current || isYoutube) return;
+
+    const baseOffset = playbackOffsetRef.current;
+    const baseCtxTime = ctxStartTimeRef.current;
+
+    for (const chunk of chunksRef.current) {
+      if (scheduledChunkIndicesRef.current.has(chunk.index)) continue;
+      const chunkEnd = chunk.startSec + chunk.durationSec;
+      if (chunkEnd <= baseOffset) continue;
+
+      const src = ctx.createBufferSource();
+      src.buffer = chunk.instrumentalBuffer;
+      src.connect(ctx.destination);
+
+      if (chunk.startSec >= baseOffset) {
+        const startWhen = baseCtxTime + (chunk.startSec - baseOffset);
+        src.start(Math.max(ctx.currentTime, startWhen), 0);
+      } else {
+        const innerOffset = baseOffset - chunk.startSec;
+        src.start(ctx.currentTime, innerOffset);
+      }
+
+      scheduledChunkIndicesRef.current.add(chunk.index);
+      activeSourcesRef.current.push(src);
+    }
+  }, [isYoutube]);
+
+  const startOrResumePlayback = useCallback(async () => {
+    await initMicrophone();
+
+    if (isYoutube) {
+      try {
+        ytPlayerRef.current?.playVideo();
+      } catch {
+        // ignore if player not ready yet
+      }
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      smoothClockRef.current.sync(currentTimeRef.current, true);
+      tvBridge.send('STATE', {
+        status: 'playing',
+        title: song.title,
+        artist: song.artist,
+      });
+      return;
+    }
+
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    stopScheduledAudio();
+    ctxStartTimeRef.current = ctx.currentTime;
+    isPlayingRef.current = true;
+    setIsPlaying(true);
+    smoothClockRef.current.sync(playbackOffsetRef.current, true);
+    scheduleReadyChunks();
+    tvBridge.send('STATE', {
+      status: 'playing',
+      title: song.title,
+      artist: song.artist,
+    });
+  }, [initMicrophone, isYoutube, scheduleReadyChunks, song.artist, song.title, stopScheduledAudio, tvBridge]);
+
+  const pausePlayback = useCallback(() => {
+    if (isYoutube) {
+      try {
+        ytPlayerRef.current?.pauseVideo();
+      } catch {
+        // ignore
+      }
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      smoothClockRef.current.sync(currentTimeRef.current, false);
+      tvBridge.send('STATE', { status: 'paused', timeSec: currentTimeRef.current });
+      return;
+    }
+
+    const ctx = audioCtxRef.current;
+    if (!ctx || !isPlayingRef.current) return;
+    const elapsed = playbackOffsetRef.current + (ctx.currentTime - ctxStartTimeRef.current);
+    playbackOffsetRef.current = Math.min(durationRef.current, Math.max(0, elapsed));
+    currentTimeRef.current = playbackOffsetRef.current;
+    setCurrentTime(playbackOffsetRef.current);
+    setSmoothClockSec(playbackOffsetRef.current);
+    smoothClockRef.current.sync(playbackOffsetRef.current, false);
+    isPlayingRef.current = false;
+    setIsPlaying(false);
+    stopScheduledAudio();
+    tvBridge.send('STATE', { status: 'paused', timeSec: playbackOffsetRef.current });
+  }, [isYoutube, stopScheduledAudio, tvBridge]);
+
+  const handleReplay = useCallback(async () => {
+    if (!isYoutube) {
+      stopScheduledAudio();
+    }
+    finishedRef.current = false;
+    playbackOffsetRef.current = 0;
+    currentTimeRef.current = 0;
+    lastSampleTimeRef.current = -1;
+    lastSentLyricIdxRef.current = -1;
+    singerSamplesRef.current = [];
+    smoothClockRef.current.reset(0);
+    setCurrentTime(0);
+    setSmoothClockSec(0);
+    setLiveScore({ total: 0, pitchAccuracy: 0, rhythmPresence: 0, stability: 0 });
+    setReplayedNotice(true);
+    window.setTimeout(() => setReplayedNotice(false), 2200);
+
+    if (isYoutube) {
+      try {
+        ytPlayerRef.current?.seekTo(0, true);
+        ytPlayerRef.current?.playVideo();
+      } catch {
+        // ignore
+      }
+      await initMicrophone();
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      smoothClockRef.current.sync(0, true);
+      return;
+    }
+
+    await startOrResumePlayback();
+  }, [initMicrophone, isYoutube, startOrResumePlayback, stopScheduledAudio]);
+
+  const completePerformance = useCallback(() => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    isPlayingRef.current = false;
+    setIsPlaying(false);
+    smoothClockRef.current.sync(currentTimeRef.current, false);
+
+    if (isYoutube) {
+      try {
+        ytPlayerRef.current?.pauseVideo();
+      } catch {
+        // ignore
+      }
+    } else {
+      stopScheduledAudio();
+    }
+    stopMicrophone();
+
+    const finalScore = isYoutube
+      ? computeYoutubeMicScore(
+          singerSamplesRef.current,
+          lyricTimesRef.current,
+          difficultyRef.current,
+          Math.max(currentTimeRef.current, 10)
+        )
+      : computeKaraokeScore(
+          referenceTrackRef.current,
+          singerSamplesRef.current,
+          difficultyRef.current,
+          micOffsetMsRef.current
+        );
+
+    tvBridge.send('SCORE_FINAL', {
+      title: song.title,
+      ...finalScore,
+    });
+    onFinish(finalScore);
+  }, [isYoutube, onFinish, song.title, stopMicrophone, stopScheduledAudio, tvBridge]);
+
+  // Preparação: YouTube Player oficial OU áudio local/demo em fatias de 15s
+  useEffect(() => {
+    const abortController = new AbortController();
+    finishedRef.current = false;
+    chunksRef.current = [];
+    referenceTrackRef.current = [];
+    singerSamplesRef.current = [];
+    playbackOffsetRef.current = 0;
+    currentTimeRef.current = 0;
+    smoothClockRef.current.reset(0);
+    setCurrentTime(0);
+    setSmoothClockSec(0);
+    setPrepError(null);
+    setYtEmbedError(null);
+    setYtReady(false);
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioCtx({ latencyHint: 'interactive' });
+    } catch {
+      ctx = new AudioCtx();
+    }
+    audioCtxRef.current = ctx;
+
+    // --- MODO YOUTUBE ---
+    if (isYoutube && song.youtubeVideoId) {
+      setStagePhase('ready');
+      initMicrophone();
+
+      let destroyed = false;
+      loadYouTubeIframeApi()
+        .then((YT) => {
+          if (destroyed || !ytContainerRef.current) return;
+          ytContainerRef.current.innerHTML = '';
+          const mountEl = document.createElement('div');
+          mountEl.style.width = '100%';
+          mountEl.style.height = '100%';
+          ytContainerRef.current.appendChild(mountEl);
+
+          const player = new YT.Player(mountEl, {
+            videoId: song.youtubeVideoId!,
+            width: '100%',
+            height: '100%',
+            playerVars: {
+              autoplay: 1,
+              playsinline: 1,
+              rel: 0,
+              modestbranding: 1,
+              enablejsapi: 1,
+              origin: window.location.origin,
+            },
+            events: {
+              onReady: (ev) => {
+                if (destroyed) return;
+                setYtReady(true);
+                const dur = ev.target.getDuration();
+                if (Number.isFinite(dur) && dur > 0) {
+                  setDurationSec(dur);
+                  durationRef.current = dur;
+                }
+                try {
+                  ev.target.playVideo();
+                } catch {
+                  // autoplay pode exigir toque no celular
+                }
+              },
+              onStateChange: (ev) => {
+                if (destroyed) return;
+                if (ev.data === 1) {
+                  isPlayingRef.current = true;
+                  setIsPlaying(true);
+                  initMicrophone();
+                  const dur = ev.target.getDuration();
+                  if (Number.isFinite(dur) && dur > 0) {
+                    setDurationSec(dur);
+                    durationRef.current = dur;
+                  }
+                  const t = ev.target.getCurrentTime?.() ?? currentTimeRef.current;
+                  smoothClockRef.current.sync(t, true);
+                  tvBridge.send('STATE', {
+                    status: 'playing',
+                    title: song.title,
+                    artist: song.artist,
+                  });
+                } else if (ev.data === 2) {
+                  isPlayingRef.current = false;
+                  setIsPlaying(false);
+                  const t = ev.target.getCurrentTime?.() ?? currentTimeRef.current;
+                  smoothClockRef.current.sync(t, false);
+                  tvBridge.send('STATE', {
+                    status: 'paused',
+                    timeSec: currentTimeRef.current,
+                  });
+                } else if (ev.data === 0) {
+                  completePerformance();
+                }
+              },
+              onError: (ev) => {
+                if (destroyed) return;
+                const blockedEmbed = ev.data === 101 || ev.data === 150;
+                setYtEmbedError(
+                  blockedEmbed
+                    ? 'O dono deste vídeo bloqueou a reprodução fora do YouTube. Volte e escolha outra versão karaokê nos resultados.'
+                    : 'Não foi possível reproduzir este vídeo do YouTube. Tente outra versão na busca.'
+                );
+              },
+            },
+          });
+
+          ytPlayerRef.current = player;
+        })
+        .catch((err) => {
+          if (!destroyed) {
+            setYtEmbedError((err as Error).message || 'Falha ao carregar player do YouTube.');
+          }
+        });
+
+      return () => {
+        destroyed = true;
+        abortController.abort();
+        isPlayingRef.current = false;
+        try {
+          ytPlayerRef.current?.destroy();
+        } catch {
+          // ignore
+        }
+        ytPlayerRef.current = null;
+        stopMicrophone();
+        ctx.close().catch(() => {});
+        audioCtxRef.current = null;
+      };
+    }
+
+    // --- MODO LOCAL / DEMO ---
+    setStagePhase('preparing');
+
+    const prepare = async () => {
+      try {
+        const cached = getCachedTrack(song.key);
+        if (cached) {
+          chunksRef.current = cached.chunks;
+          referenceTrackRef.current = cached.referencePitchTrack;
+          setReferenceTrack(cached.referencePitchTrack);
+          setDurationSec(cached.durationSec);
+          durationRef.current = cached.durationSec;
+          setSepProgress({
+            modelLoaded: true,
+            readyToPlay: true,
+            chunksProcessed: cached.chunks.length,
+            totalChunks: cached.chunks.length,
+            engineUsed: cached.engineUsed,
+          });
+          setStagePhase('ready');
+          await startOrResumePlayback();
+          return;
+        }
+
+        let decoded: AudioBuffer;
+        if (song.sourceType === 'demo' && song.demoTrack) {
+          decoded = synthesizeDemoAudioBuffer(ctx, song.demoTrack);
+        } else if (song.file) {
+          const arrayBuf = await song.file.arrayBuffer();
+          decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        } else {
+          throw new Error('Arquivo de áudio indisponível.');
+        }
+
+        if (abortController.signal.aborted) return;
+
+        setDurationSec(decoded.duration);
+        durationRef.current = decoded.duration;
+
+        let startedStage = false;
+        const allFrames: PitchFrame[] = [];
+
+        const finishedChunks = await processAudioInChunks(
+          ctx,
+          decoded,
+          (chunk, progress) => {
+            if (abortController.signal.aborted) return;
+            chunksRef.current = [...chunksRef.current, chunk];
+            allFrames.push(...chunk.vocalPitchTrack);
+            referenceTrackRef.current = [...allFrames];
+            setReferenceTrack([...allFrames]);
+            setSepProgress(progress);
+
+            if (!startedStage && progress.readyToPlay) {
+              startedStage = true;
+              setStagePhase('ready');
+              startOrResumePlayback();
+            } else if (isPlayingRef.current) {
+              scheduleReadyChunks();
+            }
+          },
+          undefined,
+          abortController.signal
+        );
+
+        if (!abortController.signal.aborted && finishedChunks.length > 0) {
+          setCachedTrack({
+            songKey: song.key,
+            durationSec: decoded.duration,
+            chunks: finishedChunks,
+            referencePitchTrack: [...allFrames],
+            engineUsed: 'webaudio-center-cancel-fallback',
+            cachedAt: Date.now(),
+          });
+        }
+      } catch (err) {
+        if (!abortController.signal.aborted) {
+          setPrepError(
+            (err as Error).message ||
+              'Não foi possível decodificar este arquivo de áudio. Tente MP3, WAV ou M4A.'
+          );
+          setStagePhase('error');
+        }
+      }
+    };
+
+    prepare();
+
+    return () => {
+      abortController.abort();
+      isPlayingRef.current = false;
+      stopScheduledAudio();
+      stopMicrophone();
+      ctx.close().catch(() => {});
+      audioCtxRef.current = null;
+    };
+  }, [
+    completePerformance,
+    initMicrophone,
+    isYoutube,
+    scheduleReadyChunks,
+    song,
+    startOrResumePlayback,
+    stopMicrophone,
+    stopScheduledAudio,
+    tvBridge,
+  ]);
+
+  // Loop a 60 FPS: SmoothMediaClock + Noise Gate (Ramo B) + YIN Seco (Ramo A) + Placar
+  useEffect(() => {
+    let rafId: number | null = null;
+
+    const tick = (perfNow: number) => {
+      const ctx = audioCtxRef.current;
+
+      let reportedNow = currentTimeRef.current;
+      if (isYoutube) {
+        if (ytPlayerRef.current && typeof ytPlayerRef.current.getCurrentTime === 'function') {
+          try {
+            const t = ytPlayerRef.current.getCurrentTime();
+            if (Number.isFinite(t) && t >= 0) {
+              reportedNow = t;
+            }
+          } catch {
+            // ignore while player initializes
+          }
+        }
+      } else if (isPlayingRef.current && ctx) {
+        reportedNow = playbackOffsetRef.current + (ctx.currentTime - ctxStartTimeRef.current);
+      }
+
+      smoothClockRef.current.sync(reportedNow, isPlayingRef.current);
+      const interpolatedNow = smoothClockRef.current.getTimeSec();
+
+      // Ramo A (SECO p/ YIN) + atualização em tempo real do Noise Gate no Ramo B
+      if (vocalChainRef.current && micTimeBufRef.current && ctx) {
+        const rms = vocalChainRef.current.updateGateAndGetRms(micTimeBufRef.current);
+        setMicLevelPct(Math.min(100, Math.round(rms * 420)));
+
+        const { freqHz } = detectPitchYIN(micTimeBufRef.current, ctx.sampleRate);
+        const midi = freqHz ? freqToMidi(freqHz) : null;
+        setCurrentSingerMidi(midi);
+
+        if (isPlayingRef.current) {
+          if (interpolatedNow - lastSampleTimeRef.current >= 0.045) {
+            lastSampleTimeRef.current = interpolatedNow;
+            singerSamplesRef.current.push({
+              timeSec: interpolatedNow,
+              freqHz,
+              midiNote: midi,
+              rms,
+            });
+          }
+        }
+      }
+
+      if (isPlayingRef.current) {
+        currentTimeRef.current = interpolatedNow;
+        setCurrentTime(interpolatedNow);
+        setSmoothClockSec(interpolatedNow);
+
+        // Atualiza placar ao vivo a cada ~320ms
+        if (perfNow - lastScoreUpdateRef.current > 320) {
+          lastScoreUpdateRef.current = perfNow;
+          const breakdown = isYoutube
+            ? computeYoutubeMicScore(
+                singerSamplesRef.current,
+                lyricTimesRef.current,
+                difficultyRef.current,
+                interpolatedNow
+              )
+            : computeKaraokeScore(
+                referenceTrackRef.current,
+                singerSamplesRef.current,
+                difficultyRef.current,
+                micOffsetMsRef.current,
+                interpolatedNow
+              );
+          setLiveScore(breakdown);
+          tvBridge.send('SCORE_LIVE', { ...breakdown, timeSec: interpolatedNow });
+        }
+
+        if (!isYoutube && interpolatedNow >= durationRef.current - 0.08) {
+          completePerformance();
+          return;
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [completePerformance, isYoutube, tvBridge]);
+
+  // Cálculo determinístico do preenchimento dourado + 3 pontinhos via SmoothMediaClock + LRC real
+  const lyricClockSec = smoothClockSec - syncState.offsetSec + lyricOffsetSec;
+
+  const visualCue = useMemo(
+    () => computeKaraokeVisualCue(song.lyrics, lyricClockSec),
+    [song.lyrics, lyricClockSec]
+  );
+
+  // Sincroniza verso atual e progresso de cor com Android TV
+  useEffect(() => {
+    if (!visualCue.currentText || syncState.preferVideoNativeLyrics) return;
+    const now = performance.now();
+    const changedLine = visualCue.activeIndex !== lastSentLyricIdxRef.current;
+    if (changedLine || now - lastTvLyricPushRef.current > 120) {
+      lastSentLyricIdxRef.current = visualCue.activeIndex;
+      lastTvLyricPushRef.current = now;
+      tvBridge.send('LYRIC', {
+        current: visualCue.currentText,
+        next: visualCue.nextText,
+        progress: Number(visualCue.fillProgress01.toFixed(3)),
+      });
+    }
+  }, [visualCue, syncState.preferVideoNativeLyrics, tvBridge]);
+
+  const progressPct = durationSec > 0 ? Math.min(100, (currentTime / durationSec) * 100) : 0;
+
+  if (stagePhase === 'preparing') {
+    return (
+      <div className="min-h-[100dvh] bg-[#F4F7FA] text-[#0F172A] flex flex-col items-center justify-center p-6 text-center">
+        <div className="max-w-md w-full bg-white rounded-3xl border-2 border-[#E2E8F0] border-b-4 p-6 flex flex-col items-center space-y-5 shadow-sm">
+          <PiukeReactionCard
+            reaction={getReactionById('rindo')}
+            customMedia={customMedia}
+            size="lg"
+          />
+          <div className="space-y-1.5">
+            <h2 className="text-xl font-extrabold text-[#0F172A]">Preparando o palco...</h2>
+            <p className="text-sm text-[#475569]">
+              Separando a 1ª fatia de 15s localmente (voz original em 0% e gabarito YIN para{' '}
+              <span className="text-[#007799] font-extrabold">{song.title}</span>).
+            </p>
+          </div>
+          <Button3D type="button" variant="white" size="md" onClick={onExit} className="w-full">
+            Cancelar
+          </Button3D>
+        </div>
+      </div>
+    );
+  }
+
+  if (stagePhase === 'error') {
+    return (
+      <div className="min-h-[100dvh] bg-[#F4F7FA] text-[#0F172A] flex flex-col items-center justify-center p-6 text-center">
+        <div className="max-w-md w-full bg-white rounded-3xl border-2 border-[#E2E8F0] border-b-4 p-6 flex flex-col items-center space-y-5 shadow-sm">
+          <PiukeReactionCard
+            reaction={getReactionById('caindo_duro')}
+            customMedia={customMedia}
+            size="md"
+          />
+          <div className="space-y-1.5">
+            <h2 className="text-xl font-extrabold text-[#0F172A]">
+              Ops! Não deu para abrir o áudio
+            </h2>
+            <p className="text-sm font-semibold text-[#DC2626]">{prepError}</p>
+          </div>
+          <Button3D type="button" variant="neonBlue" size="lg" onClick={onExit} className="w-full">
+            Voltar para a biblioteca
+          </Button3D>
+        </div>
+      </div>
+    );
+  }
+
+  const fillPct = Number((visualCue.fillProgress01 * 100).toFixed(1));
+  const showOneTapBanner =
+    isYoutube &&
+    song.lyrics.length > 0 &&
+    syncState.needsOneTapPrompt &&
+    !syncState.preferVideoNativeLyrics;
+
+  const hasWarmupPeriod = currentTime < 4 && liveScore.total === 0;
+  const liveReaction = hasWarmupPeriod
+    ? getReactionById('rindo')
+    : getReactionForScore(liveScore.total);
+
+  const liveMascotHint = hasWarmupPeriod
+    ? isPlaying
+      ? 'Solta a voz no mic!'
+      : 'Toque em Cantar!'
+    : liveScore.total >= 98
+      ? 'Nota máxima! Ovacionado!'
+      : liveScore.total >= 91
+        ? 'Mandou muito bem!'
+        : liveScore.total >= 85
+          ? 'Segurando o tom!'
+          : liveScore.total >= 75
+            ? 'Boa! Foca no ritmo!'
+            : liveScore.total >= 65
+              ? 'Quase lá, solta o gogó!'
+              : 'Respira e sobe a nota!';
+
+  return (
+    <div className="min-h-screen-safe bg-[#F4F7FA] text-[#0F172A] flex flex-col pt-safe">
+      {/* Duolingo Lesson-Style Sticky Top Header */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b-2 border-[#E2E8F0] px-safe">
+        <div className="max-w-md landscape:max-w-5xl md:max-w-5xl lg:max-w-6xl mx-auto px-3.5 py-2 [@media(orientation:landscape)_and_(max-height:500px)]:py-1.5 flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onExit}
+            aria-label="Sair do palco"
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-2xl bg-[#F4F7FA] border-2 border-[#E2E8F0] text-[#475569] hover:text-[#0F172A] active:scale-95 transition-all shrink-0"
+          >
+            <X className="w-5 h-5" />
+          </button>
+
+          {/* Thick Gamified Progress Bar + Song Title */}
+          <div className="flex-1 min-w-0 space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
+              <span className="text-[#0F172A] truncate">{song.title}</span>
+              <span className="font-mono text-[#64748B] tabular-nums shrink-0">
+                {formatClock(currentTime)}/{formatClock(durationSec)}
+              </span>
+            </div>
+            <div className="w-full h-3.5 rounded-full bg-[#E2E8F0] overflow-hidden border border-[#CBD5E1]">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#00D4FF] via-[#FFE600] to-[#F59E0B] transition-[width] duration-150"
+                style={{ width: `${Math.max(3, progressPct)}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Live Score Pill */}
+          <div className="px-2.5 py-1 rounded-2xl bg-[#0F172A] border-b-2 border-black text-center shrink-0">
+            <div className="text-[8px] font-extrabold uppercase tracking-wider text-[#94A3B8] leading-none">
+              {isYoutube ? 'Palco' : 'YIN'}
+            </div>
+            <div className="font-mono text-base font-extrabold text-[#FFE600] tabular-nums leading-tight">
+              {liveScore.total}
+            </div>
+          </div>
+
+          {/* Android TV Quick Button */}
+          <button
+            type="button"
+            onClick={onOpenTvModal}
+            aria-label="Conectar Android TV"
+            className={`min-w-[40px] min-h-[40px] rounded-2xl border-2 border-b-3 flex items-center justify-center transition-all shrink-0 active:translate-y-0.5 ${
+              tvStatus === 'connected'
+                ? 'bg-[#00D4FF] border-[#0099CC] text-[#0F172A]'
+                : 'bg-white border-[#CBD5E1] text-[#475569] hover:border-[#00D4FF]'
+            }`}
+          >
+            <Tv className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Adaptive Gamified Stage (1-col portrait, 2-pane landscape & tablet) */}
+      <main className="flex-1 w-full max-w-md landscape:max-w-5xl md:max-w-5xl lg:max-w-6xl mx-auto px-3.5 px-safe py-2.5 sm:py-3.5 grid grid-cols-1 landscape:grid-cols-12 md:grid-cols-12 gap-2.5 sm:gap-4 items-stretch pb-safe">
+        {/* Left Pane: Difficulty + Video/MelodyCanvas + Live Mascot */}
+        <div className="landscape:col-span-5 md:col-span-5 flex flex-col justify-between gap-2 sm:gap-2.5">
+          {/* Compact Difficulty + Modo TV / Festa */}
+          <div className="flex items-center justify-between gap-2">
+            <div
+              className="inline-flex items-center p-1 rounded-2xl bg-white border-2 border-[#E2E8F0]"
+              role="group"
+              aria-label="Nível de dificuldade"
+            >
+              {(['easy', 'medium', 'hard'] as Difficulty[]).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => onDifficultyChange(d)}
+                  className={`min-h-[32px] px-2.5 py-1 rounded-xl text-[11px] font-extrabold transition-colors whitespace-nowrap shrink-0 ${
+                    difficulty === d
+                      ? 'bg-[#0F172A] text-[#FFE600]'
+                      : 'text-[#64748B] hover:text-[#0F172A]'
+                  }`}
+                >
+                  {DIFFICULTY_LABELS[d].label}
+                </button>
+              ))}
+            </div>
+
+            {partyTvMode ? (
+              <button
+                type="button"
+                onClick={() => setShowCalibration(true)}
+                className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#0F172A] border border-black text-[#FFE600] text-[11px] font-extrabold flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                <Tv className="w-3.5 h-3.5 shrink-0" />
+                <span>Modo TV</span>
+              </button>
+            ) : (
+              <span className="text-[11px] font-bold text-[#64748B] truncate">
+                {!isYoutube &&
+                sepProgress &&
+                sepProgress.chunksProcessed < sepProgress.totalChunks
+                  ? `Fatia ${sepProgress.chunksProcessed}/${sepProgress.totalChunks}`
+                  : planSummaryText}
+              </span>
+            )}
+          </div>
+
+          {/* Video Player (YouTube) + Melody Canvas */}
+          <div className="space-y-2">
+            {isYoutube && (
+              <div className="relative w-full aspect-video max-h-[26vh] landscape:max-h-[34vh] md:max-h-[34vh] rounded-3xl overflow-hidden bg-black border-2 border-[#0F172A] border-b-4 shadow-sm">
+                {ytEmbedError ? (
+                  <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center space-y-2.5 bg-[#0F172A]">
+                    <AlertCircle className="w-7 h-7 text-[#FF4B4B]" />
+                    <p className="text-xs text-slate-200">{ytEmbedError}</p>
+                    <Button3D type="button" variant="neonYellow" size="sm" onClick={onExit}>
+                      Escolher outro vídeo
+                    </Button3D>
+                  </div>
+                ) : (
+                  <>
+                    <div ref={ytContainerRef} className="w-full h-full" />
+                    {!ytReady && (
+                      <div className="absolute inset-0 bg-[#0F172A]/90 flex flex-col items-center justify-center gap-2 pointer-events-none">
+                        <div className="w-7 h-7 rounded-full border-2 border-[#00D4FF] border-t-transparent animate-spin" />
+                        <span className="text-xs font-bold text-slate-200">
+                          Carregando vídeo oficial do YouTube...
+                        </span>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            <MelodyCanvas
+              referenceTrack={referenceTrack}
+              singerSamplesRef={singerSamplesRef}
+              currentTimeRef={currentTimeRef}
+              currentSingerMidi={currentSingerMidi}
+              difficulty={difficulty}
+              offsetMs={micOffsetMs}
+              isPlaying={isPlaying}
+              mode={isYoutube ? 'youtube' : 'reference'}
+              compact={isYoutube}
+            />
+          </div>
+
+          {/* Live Corner Mascot Interaction Strip */}
+          <div className="flex items-center gap-2.5 bg-white rounded-2xl border-2 border-[#E2E8F0] px-3 py-2">
+            <div className="shrink-0">
+              <PiukeReactionCard reaction={liveReaction} customMedia={customMedia} size="sm" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#007799]">
+                  PiuKê ao vivo
+                </span>
+                <span className="font-mono text-[10px] font-bold text-[#64748B] tabular-nums">
+                  {isYoutube ? 'Ritmo' : 'YIN'}: {liveScore.total} pts
+                </span>
+              </div>
+              <p className="text-xs font-extrabold text-[#0F172A] truncate">{liveMascotHint}</p>
+            </div>
+          </div>
+        </div>
+
+        {/* Right Pane: Mic Guard + Calibration + Lyrics Card + Thumb-Zone Controls */}
+        <div className="landscape:col-span-7 md:col-span-7 flex flex-col justify-between gap-2 sm:gap-2.5">
+          {/* Mic Permission Guard */}
+          {micState === 'denied' && (
+            <div className="rounded-2xl bg-[#FEF2F2] border-2 border-[#FECACA] px-3.5 py-2.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#991B1B]">
+                <MicOff className="w-4 h-4 text-[#DC2626] shrink-0" />
+                <span>Microfone bloqueado. Libere para pontuar!</span>
+              </div>
+              <Button3D type="button" variant="danger" size="sm" onClick={initMicrophone}>
+                Ativar mic
+              </Button3D>
+            </div>
+          )}
+
+        {/* Banner compacto de calibração de 1 toque */}
+        {showOneTapBanner && (
+          <div className="rounded-2xl bg-[#FFFBEB] border-2 border-[#FDE68A] px-3.5 py-2.5 space-y-2">
+            <p className="text-xs font-bold text-[#92400E]">
+              Vídeo inédito com vinheta? Toque quando a voz começar:
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button3D
+                type="button"
+                variant="neonYellow"
+                size="sm"
+                onClick={handleOneTapCalibrate}
+              >
+                Começou a cantar! (1 toque)
+              </Button3D>
+              <Button3D
+                type="button"
+                variant="white"
+                size="sm"
+                onClick={handlePreferNativeVideoLyrics}
+              >
+                Usar letra do vídeo
+              </Button3D>
+            </div>
+          </div>
+        )}
+
+        {syncNotice && (
+          <div className="rounded-2xl bg-[#E0F9FF] border-2 border-[#00D4FF] px-3 py-2 text-xs text-[#007799] font-extrabold flex items-center justify-center gap-1.5">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <span>{syncNotice}</span>
+          </div>
+        )}
+
+        {/* Priority High-Contrast Pure White Lyrics Card */}
+        <section
+          aria-label="Letra sincronizada no ritmo"
+          className="flex-1 min-h-[132px] rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 px-4 py-4 flex flex-col justify-center items-center text-center gap-2"
+        >
+          {isYoutube && syncState.preferVideoNativeLyrics ? (
+            <div className="space-y-2">
+              <p className="text-sm font-extrabold text-[#0F172A]">
+                Usando a letra do próprio vídeo do YouTube
+              </p>
+              <p className="text-xs text-[#64748B]">
+                Legenda do PiuKê ocultada para não duplicar a letra na tela.
+              </p>
+              {song.lyrics.length > 0 && (
+                <Button3D
+                  type="button"
+                  variant="white"
+                  size="sm"
+                  onClick={() =>
+                    setSyncState((prev) => ({ ...prev, preferVideoNativeLyrics: false }))
+                  }
+                >
+                  <Eye className="w-3.5 h-3.5 text-[#0099CC]" />
+                  <span>Mostrar letra do PiuKê</span>
+                </Button3D>
+              )}
+            </div>
+          ) : song.lyrics.length > 0 ? (
+            <>
+              {/* 3 pontinhos de contagem regressiva antes do próximo verso */}
+              <div className="h-3.5 flex items-center justify-center gap-2">
+                {visualCue.countdownDots > 0 &&
+                  [1, 2, 3].map((dot) => (
+                    <span
+                      key={dot}
+                      className={`w-2.5 h-2.5 rounded-full transition-all duration-150 ${
+                        dot <= visualCue.countdownDots
+                          ? 'bg-[#00D4FF] scale-110 shadow-[0_0_8px_rgba(0,212,255,0.8)]'
+                          : 'bg-[#E2E8F0] scale-90'
+                      }`}
+                    />
+                  ))}
+              </div>
+
+              {/* Verso Atual com preenchimento nítido da esquerda para a direita no fundo branco */}
+              {visualCue.activeIndex >= 0 ? (
+                <p
+                  className="text-xl sm:text-2xl font-display font-extrabold leading-snug tracking-tight"
+                  style={{
+                    backgroundImage: `linear-gradient(90deg, #0099CC ${fillPct}%, #D97706 ${Math.min(100, fillPct + 2)}%, #0F172A ${Math.min(100, fillPct + 3)}%)`,
+                    WebkitBackgroundClip: 'text',
+                    backgroundClip: 'text',
+                    WebkitTextFillColor: 'transparent',
+                    color: '#0F172A',
+                  }}
+                >
+                  {visualCue.currentText}
+                </p>
+              ) : (
+                <p className="text-xl font-display font-extrabold text-[#0F172A] leading-snug">
+                  {visualCue.countdownDots > 0
+                    ? `Vai entrar: ${visualCue.currentText}`
+                    : 'Prepare a voz...'}
+                </p>
+              )}
+
+              {/* Próximo Verso */}
+              <p className="text-sm font-bold text-[#64748B] leading-snug min-h-[1.5rem]">
+                {visualCue.nextText || 'Último verso — capricha no final!'}
+              </p>
+
+              {/* Ajuste fino (-0.5s / +0.5s) */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setLyricOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
+                  className="min-h-[32px] px-2.5 rounded-xl bg-[#F4F7FA] border border-[#CBD5E1] text-[11px] font-mono font-bold text-[#0F172A] hover:border-[#00D4FF] active:scale-95 transition-all"
+                >
+                  -0.5s
+                </button>
+                <span className="font-mono text-[11px] font-bold text-[#64748B] tabular-nums min-w-[46px]">
+                  {lyricOffsetSec >= 0
+                    ? `+${lyricOffsetSec.toFixed(1)}s`
+                    : `${lyricOffsetSec.toFixed(1)}s`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLyricOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
+                  className="min-h-[32px] px-2.5 rounded-xl bg-[#F4F7FA] border border-[#CBD5E1] text-[11px] font-mono font-bold text-[#0F172A] hover:border-[#00D4FF] active:scale-95 transition-all"
+                >
+                  +0.5s
+                </button>
+                {isYoutube && (
+                  <button
+                    type="button"
+                    onClick={handlePreferNativeVideoLyrics}
+                    className="min-h-[32px] px-2.5 rounded-xl bg-[#F4F7FA] border border-[#CBD5E1] text-[11px] font-bold text-[#475569] hover:text-[#0F172A] inline-flex items-center gap-1"
+                  >
+                    <EyeOff className="w-3 h-3" />
+                    <span>Letra vídeo</span>
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="space-y-1">
+              <p className="text-sm font-extrabold text-[#0F172A]">
+                {isYoutube ? 'Acompanhe a letra pelo vídeo acima' : 'Modo Instrumental Livre'}
+              </p>
+              <p className="text-xs text-[#64748B]">
+                {isYoutube
+                  ? 'Cante acompanhando o vídeo do YouTube acima!'
+                  : 'Acompanhe pelas barras de melodia acima!'}
+              </p>
+            </div>
+          )}
+        </section>
+
+        {/* Thumb-Zone Transport, Live Voice PA Toggle & Mic Meter */}
+        <section className="bg-white border-2 border-[#E2E8F0] border-b-4 rounded-3xl p-3.5 space-y-3">
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1 text-xs font-extrabold text-[#0F172A] shrink-0">
+              <Mic
+                className={`w-4 h-4 ${
+                  micState === 'active' ? 'text-[#0099CC]' : 'text-[#94A3B8]'
+                }`}
+              />
+            </div>
+
+            <div className="flex-1 min-w-[60px] h-3 rounded-full bg-[#E2E8F0] overflow-hidden border border-[#CBD5E1]">
+              <div
+                className="h-full rounded-full transition-[width] duration-75"
+                style={{
+                  width: `${micLevelPct}%`,
+                  backgroundColor:
+                    micLevelPct > 78
+                      ? '#FF4B4B'
+                      : micLevelPct > 28
+                        ? '#00D4FF'
+                        : '#F59E0B',
+                }}
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleToggleVoiceMonitor}
+              className={`min-h-[36px] px-2.5 rounded-xl border-2 text-[11px] font-extrabold flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+                voiceMonitorEnabled
+                  ? 'bg-[#0F172A] border-[#0F172A] text-[#FFE600]'
+                  : 'bg-[#F4F7FA] border-[#CBD5E1] text-[#64748B]'
+              }`}
+            >
+              {voiceMonitorEnabled ? (
+                <Volume2 className="w-3.5 h-3.5" />
+              ) : (
+                <VolumeX className="w-3.5 h-3.5" />
+              )}
+              <span>{voiceMonitorEnabled ? 'Voz: ON' : 'Voz: OFF'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowCalibration(true)}
+              className={`min-h-[36px] px-2.5 rounded-xl border-2 text-[11px] font-extrabold flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                latencyWarning
+                  ? 'bg-[#FFFBEB] border-[#F59E0B] text-[#B45309]'
+                  : 'bg-white border-[#CBD5E1] text-[#0F172A] hover:border-[#00D4FF]'
+              }`}
+            >
+              {latencyWarning ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-[#D97706]" />
+              ) : (
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#0099CC]" />
+              )}
+              <span>Mixer</span>
+            </button>
+          </div>
+
+          {latencyWarning && voiceMonitorEnabled && (
+            <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-3 py-1.5 text-[11px] font-semibold text-[#92400E] flex items-start gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0 mt-0.5" />
+              <span>{latencyWarning}</span>
+            </div>
+          )}
+
+          {replayedNotice && (
+            <p className="text-xs text-center text-[#007799] font-extrabold">
+              Replay livre na sessão — nenhum crédito descontado!
+            </p>
+          )}
+
+          {/* Main Ergonomic 3D Buttons */}
+          <div className="grid grid-cols-3 gap-2">
+            <Button3D type="button" variant="white" size="md" onClick={handleReplay}>
+              <RotateCcw className="w-4 h-4 text-[#0099CC]" />
+              <span>Replay</span>
+            </Button3D>
+
+            <Button3D
+              type="button"
+              variant="neonBlue"
+              size="md"
+              onClick={isPlaying ? pausePlayback : startOrResumePlayback}
+            >
+              {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
+              <span>{isPlaying ? 'Pausar' : 'Cantar'}</span>
+            </Button3D>
+
+            <Button3D type="button" variant="gold" size="md" onClick={completePerformance}>
+              <Flag className="w-4 h-4" />
+              <span>Nota</span>
+            </Button3D>
+          </div>
+        </section>
+        </div>
+      </main>
+
+      {/* Bottom Sheet: Mixer de Voz (Noise Gate + Limiter Seguro + Eco <= 35%) & Calibração */}
+      {showCalibration && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0F172A]/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 px-safe"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Mixer de voz e calibração"
+        >
+          <div className="sheet-enter w-full max-w-md md:max-w-lg bg-[#F4F7FA] border-2 border-[#E2E8F0] rounded-t-3xl sm:rounded-3xl p-5 space-y-4 max-h-[90vh] overflow-y-auto pb-safe shadow-2xl">
+            <div className="w-10 h-1.5 bg-[#CBD5E1] rounded-full mx-auto sm:hidden" />
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Volume2 className="w-5 h-5 text-[#0099CC]" />
+                <h2 className="font-display text-lg font-extrabold text-[#0F172A]">
+                  Mixer de Voz na TV / Som
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCalibration(false)}
+                aria-label="Fechar mixer"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-2xl bg-white border-2 border-[#E2E8F0] text-[#475569] hover:text-[#0F172A]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Botão Único: Modo TV / Festa vs Modo Celular / Cabo */}
+            <div
+              className={`rounded-3xl border-2 border-b-4 p-4 space-y-2.5 transition-colors ${
+                partyTvMode
+                  ? 'bg-[#FFFBEB] border-[#F59E0B]'
+                  : 'bg-white border-[#E2E8F0]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <span className="text-sm font-extrabold text-[#0F172A] flex items-center gap-1.5">
+                    <Tv className="w-4 h-4 text-[#D97706]" />
+                    <span>Modo TV / Festa</span>
+                  </span>
+                  <span className="text-[11px] font-medium text-[#475569] block">
+                    {partyTvMode
+                      ? 'Preset de TV ativo · Eco 0% · Voz 50% · Gate firme'
+                      : 'Modo Celular / Cabo · Eco 15% · Voz 85% · Gate padrão'}
+                  </span>
+                </div>
+                <Button3D
+                  type="button"
+                  variant={partyTvMode ? 'darkBadge' : 'white'}
+                  size="sm"
+                  onClick={handleTogglePartyTvMode}
+                  aria-pressed={partyTvMode}
+                >
+                  {partyTvMode ? 'ON · Ativo' : 'Ativar'}
+                </Button3D>
+              </div>
+
+              {partyTvMode && (
+                <p className="text-xs font-semibold text-[#92400E] leading-relaxed pt-1 border-t border-[#FDE68A]">
+                  Modo Festa ativo: eco zerado e filtro reforçado para a TV. Segure o aparelho a
+                  ~10–15 cm da boca.
+                </p>
+              )}
+            </div>
+
+            {latencyWarning && (
+              <div className="rounded-2xl bg-[#FFFBEB] border-2 border-[#FDE68A] p-3.5 flex items-start gap-2.5 text-xs font-semibold text-[#92400E] leading-relaxed">
+                <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+                <span>{latencyWarning}</span>
+              </div>
+            )}
+
+            {/* Controle 1: Volume da Voz + Eco (limitado a 35%) */}
+            <div className="rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 p-4 space-y-3.5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <span className="text-sm font-extrabold text-[#0F172A] block">
+                    Voz no som / TV
+                  </span>
+                  <span className="text-[11px] text-[#64748B]">
+                    Noise Gate ({partyTvMode ? '0.032 firme' : '0.018 padrão'}) + Limiter de teto
+                  </span>
+                </div>
+                <Button3D
+                  type="button"
+                  variant={voiceMonitorEnabled ? 'neonBlue' : 'white'}
+                  size="sm"
+                  onClick={handleToggleVoiceMonitor}
+                >
+                  {voiceMonitorEnabled ? 'LIGADO' : 'MUDO'}
+                </Button3D>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-[#475569]">Volume do microfone no som</span>
+                  <span className="font-mono font-extrabold text-[#D97706] tabular-nums">
+                    {Math.round(voiceVolume * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={140}
+                  step={5}
+                  value={Math.round(voiceVolume * 100)}
+                  onChange={(e) => {
+                    const val = Number(e.target.value) / 100;
+                    setVoiceVolume(val);
+                    if (val > 0 && !voiceMonitorEnabled) {
+                      handleToggleVoiceMonitor();
+                    }
+                  }}
+                  className="w-full accent-[#00D4FF] h-2 bg-[#E2E8F0] rounded-lg cursor-pointer"
+                />
+              </div>
+
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-[#475569]">Eco de karaokê (máx. 35%)</span>
+                  <span className="font-mono font-extrabold text-[#007799] tabular-nums">
+                    {Math.round(echoAmount * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={35}
+                  step={5}
+                  value={Math.round(echoAmount * 100)}
+                  onChange={(e) => setEchoAmount(Number(e.target.value) / 100)}
+                  className="w-full accent-[#00D4FF] h-2 bg-[#E2E8F0] rounded-lg cursor-pointer"
+                />
+              </div>
+            </div>
+
+            {/* Controle 2: Calibração de atraso Bluetooth / TV */}
+            <div className="rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#475569]">
+                  Calibração YIN ({partyTvMode ? 'Modo TV / Festa' : 'Modo Celular / Cabo'})
+                </span>
+                <span className="font-mono text-base font-extrabold text-[#007799] tabular-nums">
+                  {micOffsetMs >= 0 ? `+${micOffsetMs} ms` : `${micOffsetMs} ms`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-300}
+                max={400}
+                step={10}
+                value={micOffsetMs}
+                onChange={(e) => handleMicOffsetChange(Number(e.target.value))}
+                className="w-full accent-[#00D4FF] h-2 bg-[#E2E8F0] rounded-lg cursor-pointer"
+              />
+              <div className="flex justify-between font-mono text-[11px] text-[#64748B]">
+                <span>-300 ms</span>
+                <span>0 ms</span>
+                <span>+400 ms</span>
+              </div>
+            </div>
+
+            <div className="flex gap-3">
+              <Button3D
+                type="button"
+                variant="white"
+                size="md"
+                onClick={() => {
+                  if (partyTvMode) {
+                    handleMicOffsetChange(220);
+                    setVoiceVolume(0.5);
+                    setEchoAmount(0);
+                  } else {
+                    handleMicOffsetChange(0);
+                    setVoiceVolume(0.85);
+                    setEchoAmount(0.15);
+                  }
+                }}
+              >
+                Padrão
+              </Button3D>
+              <Button3D
+                type="button"
+                variant="neonBlue"
+                size="md"
+                onClick={() => setShowCalibration(false)}
+                className="flex-1"
+              >
+                Aplicar ajustes
+              </Button3D>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

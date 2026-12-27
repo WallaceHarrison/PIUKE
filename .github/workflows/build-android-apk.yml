@@ -1,0 +1,89 @@
+name: Build PiuKê Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install npm dependencies
+        run: npm install
+
+      - name: Build web assets
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://ais-pre-ycgnrvgquiahpeanacbblb-817899216919.us-west2.run.app' }}
+        run: npm run build
+
+      - name: Ensure Capacitor Android platform & audio permissions
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            const perms = [
+              "android.permission.INTERNET",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.WAKE_LOCK"
+            ];
+            for (const perm of perms) {
+              if (!xml.includes(perm)) {
+                xml = xml.replace("<application", `    <uses-permission android:name="${perm}" />\n    <application`);
+              }
+            }
+            const features = [
+              "android.hardware.microphone",
+              "android.hardware.touchscreen"
+            ];
+            for (const feat of features) {
+              if (!xml.includes(feat)) {
+                xml = xml.replace("<application", `    <uses-feature android:name="${feat}" android:required="false" />\n    <application`);
+              }
+            }
+            xml = xml.replace(/android:screenOrientation="[^"]*"/g, "android:screenOrientation=\"fullUser\"");
+            if (!xml.includes("android:screenOrientation=")) {
+              xml = xml.replace("<activity", "<activity\n            android:screenOrientation=\"fullUser\"");
+            }
+            if (!xml.includes("smallestScreenSize")) {
+              xml = xml.replace(
+                /android:configChanges="[^"]*"/,
+                "android:configChanges=\"orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode\""
+              );
+            }
+            fs.writeFileSync(p, xml, "utf8");
+          '
+          npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload PiuKê APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: piuke-android-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
