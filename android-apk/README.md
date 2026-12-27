@@ -1,17 +1,18 @@
 # 📱 Baixar e Instalar o PiuKê no Android
 
-Aqui está o instalador do aplicativo **PiuKê** pronto para baixar direto no seu tablet ou celular Android.
+Aqui está a pasta do instalador **`PiuKe-Android.apk`** para baixar direto no seu tablet ou celular Android.
 
-## ⬇️ Clique para baixar
+## ⬇️ Como baixar agora
 
-👉 [**`PiuKe-Android.apk`**](./PiuKe-Android.apk) — toque neste link (ou no arquivo na lista acima) e depois toque em **Download** para salvar no aparelho.
-
-*(Se o arquivo `PiuKe-Android.apk` ainda não aparecer logo após você enviar o projeto para o GitHub, aguarde cerca de **2 minutos** a compilação automática finalizar e recarregue esta pasta.)*
+1. Verifique na lista de arquivos acima desta pasta se **`PiuKe-Android.apk`** já apareceu.
+   - Se **ainda não aparecer** logo após você sincronizar o código, aguarde cerca de **2–3 minutos** enquanto o GitHub Actions compila o APK automaticamente na nuvem e recarregue esta página.
+2. Assim que aparecer, toque em **`PiuKe-Android.apk`** → toque em **Download / Raw** para salvar no tablet.
+3. Você também pode baixar direto pela aba **Releases** do repositório no GitHub (`PiuKê Karaokê Android (APK)`).
 
 ---
 
 ## 🛠️ Como instalar no Tablet ou Celular Android (3 passos)
 
-1. **Baixe o APK:** toque em [**`PiuKe-Android.apk`**](./PiuKe-Android.apk) e faça o download.
-2. **Permita e instale:** abra o arquivo na pasta *Downloads* do aparelho. Se o Android pedir permissão de segurança, toque em **Configurações → Permitir desta fonte** e confirme **Instalar**.
-3. **Abra com a logo oficial:** o ícone do **PiuKê** aparecerá na tela inicial (funciona em pé e deitado). Ao cantar, permita o acesso ao **Microfone**.
+1. **Baixe o arquivo:** toque em **`PiuKe-Android.apk`** acima e confirme o download.
+2. **Permita e instale:** abra o arquivo na pasta *Downloads* do Android. Se o sistema pedir permissão para instalar fora da Play Store, toque em **Configurações → Permitir desta fonte** e confirme **Instalar**.
+3. **Pronto para cantar:** abra o aplicativo **PiuKê** com a logo oficial (funciona em pé e deitado) e permita o acesso ao **Microfone**.

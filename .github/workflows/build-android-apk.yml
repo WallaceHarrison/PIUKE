@@ -30,8 +30,14 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Setup Android SDK & accept licenses
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
       - name: Install npm dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps
 
       - name: Build web assets
         env:
@@ -81,10 +87,11 @@ jobs:
             fs.writeFileSync(p, xml, "utf8");
           '
 
-      - name: Inject official PiuKê Android launcher icons & splash
+      - name: Inject official PiuKê Android launcher icons & background
         run: |
-          python3 -m pip install --quiet pillow
-          python3 - << 'EOF'
+          python3 -m venv /tmp/piuke-icon-env
+          /tmp/piuke-icon-env/bin/pip install --quiet pillow
+          /tmp/piuke-icon-env/bin/python - << 'EOF'
           import os
           from PIL import Image, ImageDraw
 
@@ -131,22 +138,9 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
           mkdir -p ../release-assets
           cp app/build/outputs/apk/debug/app-debug.apk ../release-assets/PiuKe-Android.apk
-
-      - name: Save PiuKe-Android.apk into android-apk folder
-        run: |
-          mkdir -p android-apk
-          cp release-assets/PiuKe-Android.apk android-apk/PiuKe-Android.apk
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add android-apk/PiuKe-Android.apk
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: atualiza PiuKe-Android.apk na pasta android-apk [skip ci]"
-            git pull --rebase origin "${GITHUB_REF_NAME}" || true
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-          fi
 
       - name: Publish PiuKê APK to GitHub Releases
         uses: softprops/action-gh-release@v2
@@ -171,3 +165,18 @@ jobs:
         with:
           name: piuke-android-apk
           path: release-assets/PiuKe-Android.apk
+
+      - name: Save PiuKe-Android.apk into android-apk folder
+        run: |
+          TARGET_BRANCH="${GITHUB_REF_NAME:-main}"
+          mkdir -p android-apk
+          cp release-assets/PiuKe-Android.apk android-apk/PiuKe-Android.apk
+          rm -rf android release-assets dist
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add android-apk/PiuKe-Android.apk
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: atualiza PiuKe-Android.apk na pasta android-apk [skip ci]"
+            git pull --rebase origin "${TARGET_BRANCH}" || true
+            git push origin "HEAD:${TARGET_BRANCH}"
+          fi
