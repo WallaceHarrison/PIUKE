@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PhaseVocalRemover } from '../audio/phaseVocalRemover';
 import { fetchMultiSourceLyrics, LyricsEngineResult } from '../services/lyricsEngine';
 
@@ -249,16 +249,19 @@ export function useDualStemPlayer({
     return d && Number.isFinite(d) ? d : 0;
   }, []);
 
-  return {
-    ready,
-    isPlaying,
-    error,
-    play,
-    pause,
-    seek,
-    getCurrentTimeSec,
-    getDurationSec,
-  };
+  return useMemo(
+    () => ({
+      ready,
+      isPlaying,
+      error,
+      play,
+      pause,
+      seek,
+      getCurrentTimeSec,
+      getDurationSec,
+    }),
+    [ready, isPlaying, error, play, pause, seek, getCurrentTimeSec, getDurationSec]
+  );
 }
 
 // =========================================================================

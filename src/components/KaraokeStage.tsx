@@ -1333,6 +1333,15 @@ export function KaraokeStage({
 
   completePerformanceRef.current = completePerformance;
 
+  const startOrResumePlaybackRef = useRef(startOrResumePlayback);
+  startOrResumePlaybackRef.current = startOrResumePlayback;
+  const initMicrophoneRef = useRef(initMicrophone);
+  initMicrophoneRef.current = initMicrophone;
+  const scheduleReadyChunksRef = useRef(scheduleReadyChunks);
+  scheduleReadyChunksRef.current = scheduleReadyChunks;
+  const dualStemPlayerRef = useRef(dualStemPlayer);
+  dualStemPlayerRef.current = dualStemPlayer;
+
   // Preparação: Dual-Stem Cloud OU YouTube Player oficial OU áudio local/demo em fatias de 15s
   useEffect(() => {
     const abortController = new AbortController();
@@ -1376,7 +1385,7 @@ export function KaraokeStage({
     // --- MODO DUAL-STEM EM NUVEM (R2 Streaming · 0 MB no aparelho) ---
     if (hasCloudStems) {
       setStagePhase('ready');
-      initMicrophone();
+      initMicrophoneRef.current();
       return () => {
         abortController.abort();
         isPlayingRef.current = false;
@@ -1393,7 +1402,7 @@ export function KaraokeStage({
     // --- MODO YOUTUBE ---
     if (isYoutube && song.youtubeVideoId) {
       setStagePhase('ready');
-      initMicrophone();
+      initMicrophoneRef.current();
 
       let destroyed = false;
       loadYouTubeIframeApi()
@@ -1439,10 +1448,13 @@ export function KaraokeStage({
               },
               onStateChange: (ev) => {
                 if (destroyed) return;
+                if (ev.data === 1 || ev.data === 2 || ev.data === 3 || ev.data === 5) {
+                  setYtReady(true);
+                }
                 if (ev.data === 1) {
                   isPlayingRef.current = true;
                   setIsPlaying(true);
-                  initMicrophone();
+                  initMicrophoneRef.current();
                   const dur = ev.target.getDuration();
                   if (Number.isFinite(dur) && dur > 0) {
                     setDurationSec(dur);
@@ -1465,7 +1477,7 @@ export function KaraokeStage({
                     timeSec: currentTimeRef.current,
                   });
                 } else if (ev.data === 0) {
-                  completePerformance();
+                  completePerformanceRef.current();
                 }
               },
               onError: (ev) => {
@@ -1528,7 +1540,7 @@ export function KaraokeStage({
             engineUsed: cached.engineUsed,
           });
           setStagePhase('ready');
-          await startOrResumePlayback();
+          await startOrResumePlaybackRef.current();
           return;
         }
 
@@ -1565,9 +1577,9 @@ export function KaraokeStage({
             if (!startedStage && progress.readyToPlay) {
               startedStage = true;
               setStagePhase('ready');
-              startOrResumePlayback();
+              startOrResumePlaybackRef.current();
             } else if (isPlayingRef.current) {
-              scheduleReadyChunks();
+              scheduleReadyChunksRef.current();
             }
           },
           undefined,
@@ -1613,16 +1625,13 @@ export function KaraokeStage({
     // Dependemos apenas da identidade do áudio/faixa para que gerar/editar a letra ao vivo não reinicie a música
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    completePerformance,
-    initMicrophone,
+    hasCloudStems,
     isYoutube,
-    scheduleReadyChunks,
     song.key,
     song.sourceType,
     song.youtubeVideoId,
     song.demoTrack,
     song.file,
-    startOrResumePlayback,
     stopMicrophone,
     stopScheduledAudio,
     tvBridge,
@@ -1640,7 +1649,7 @@ export function KaraokeStage({
 
       let reportedNow = currentTimeRef.current;
       if (hasCloudStems) {
-        const t = dualStemPlayer.getCurrentTimeSec();
+        const t = dualStemPlayerRef.current.getCurrentTimeSec();
         if (Number.isFinite(t) && t >= 0) {
           reportedNow = t;
         }
@@ -1768,7 +1777,7 @@ export function KaraokeStage({
         }
 
         if (!isYoutube && !hasCloudStems && interpolatedNow >= durationRef.current - 0.08) {
-          completePerformance();
+          completePerformanceRef.current();
           return;
         }
       }
@@ -1780,7 +1789,7 @@ export function KaraokeStage({
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [completePerformance, dualStemPlayer, hasCloudStems, isYoutube, tvBridge]);
+  }, [hasCloudStems, isYoutube, tvBridge]);
 
   // Cálculo determinístico do preenchimento dourado + 3 pontinhos via SmoothMediaClock + LRC real
   const lyricClockSec = smoothClockSec - syncState.offsetSec + lyricOffsetSec;
@@ -1789,6 +1798,21 @@ export function KaraokeStage({
     () => computeKaraokeVisualCue(stageLyrics, lyricClockSec),
     [stageLyrics, lyricClockSec]
   );
+
+  const durationSyncCheck = useMemo(
+    () => evaluateSyncDurationWarning(durationSec, song.lrclibDurationSec),
+    [durationSec, song.lrclibDurationSec]
+  );
+  const effectiveSyncWarning = Boolean(song.syncWarning || durationSyncCheck.syncWarning);
+  const effectiveSyncDiffSec =
+    durationSyncCheck.syncDiffSec > 0 ? durationSyncCheck.syncDiffSec : song.syncDiffSec || 0;
+
+  const phaseSupport = useMemo(
+    () => isPhaseRemovalSupported(hasCloudStems ? 'cloud' : song.sourceType),
+    [hasCloudStems, song.sourceType]
+  );
+
+  const getRealtimeClockSec = useCallback(() => smoothClockRef.current.getTimeSec(), []);
 
   // Sincroniza verso atual e progresso de cor com Android TV
   useEffect(() => {
@@ -1854,21 +1878,6 @@ export function KaraokeStage({
       </div>
     );
   }
-
-  const durationSyncCheck = useMemo(
-    () => evaluateSyncDurationWarning(durationSec, song.lrclibDurationSec),
-    [durationSec, song.lrclibDurationSec]
-  );
-  const effectiveSyncWarning = Boolean(song.syncWarning || durationSyncCheck.syncWarning);
-  const effectiveSyncDiffSec =
-    durationSyncCheck.syncDiffSec > 0 ? durationSyncCheck.syncDiffSec : song.syncDiffSec || 0;
-
-  const phaseSupport = useMemo(
-    () => isPhaseRemovalSupported(hasCloudStems ? 'cloud' : song.sourceType),
-    [hasCloudStems, song.sourceType]
-  );
-
-  const getRealtimeClockSec = useCallback(() => smoothClockRef.current.getTimeSec(), []);
 
   const hasWarmupPeriod = currentTime < 4 && liveScore.total === 0;
   const liveReaction = hasWarmupPeriod
