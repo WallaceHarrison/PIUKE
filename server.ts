@@ -1506,7 +1506,10 @@ app.post('/api/admin/charges/:chargeId/approve', requireAuth, requireAdmin, (req
   res.json({ ok: true });
 });
 
-// --- Server-Side Gemini 3.5 Flash-Lite Proxy Routes ---
+// --- Server-Side Gemini Proxy Routes (modelo centralizado via GEMINI_MODEL) ---
+const GEMINI_MODEL =
+  (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim() || 'gemini-3.5-flash-lite';
+
 app.post('/api/ai/clean-title', requireAuth, apiUtilityLimiter, async (req, res) => {
   const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim().slice(0, 200) : '';
   if (!filename) {
@@ -1521,7 +1524,7 @@ app.post('/api/ai/clean-title', requireAuth, apiUtilityLimiter, async (req, res)
 
   try {
     const interaction = await ai.interactions.create({
-      model: 'gemini-3.5-flash-lite',
+      model: GEMINI_MODEL,
       input: `Extraia apenas o artista original e o título limpo da música (removendo extensão, bitrate, "karaoke", "karaokê", "playback", "instrumental", "com letra", "oficial", "HD", "4K" ou nomes de canais do YouTube) a partir de "${filename}".`,
       store: false,
       response_format: {
@@ -1568,7 +1571,7 @@ app.post('/api/ai/judge', requireAuth, apiUtilityLimiter, async (req, res) => {
 
   try {
     const interaction = await ai.interactions.create({
-      model: 'gemini-3.5-flash-lite',
+      model: GEMINI_MODEL,
       system_instruction:
         'Você é o PiuKê, um passarinho canário jurado bem-humorado e carismático de karaokê brasileiro. Escreva no máximo 2 frases curtas, criativas e divertidas em português do Brasil reagindo à nota sem usar hashtags ou markdown.',
       input: `Música: "${songTitle}". Nota final: ${total}/100 (Afinação: ${pitchAccuracy}%, Ritmo e presença: ${rhythmPresence}%, Firmeza vocal: ${stability}%).`,
@@ -1714,7 +1717,7 @@ app.post(
         ].filter(Boolean);
 
         const interaction = await ai.interactions.create({
-          model: 'gemini-2.5-flash',
+          model: GEMINI_MODEL,
           system_instruction: systemInstruction,
           input: [
             {
@@ -1747,27 +1750,13 @@ app.post(
 
         const textPrompt = textPromptParts.join('\n');
 
-        try {
-          const interaction = await ai.interactions.create({
-            model: 'gemini-2.5-flash',
-            system_instruction: systemInstruction,
-            input: textPrompt,
-            store: false,
-          });
-          rawOutput = interaction.output_text?.trim() || '';
-        } catch (primaryErr) {
-          console.warn(
-            '[Gemini generate-lyrics] fallback para gemini-3.5-flash-lite:',
-            (primaryErr as Error)?.message || primaryErr
-          );
-          const fallbackInteraction = await ai.interactions.create({
-            model: 'gemini-3.5-flash-lite',
-            system_instruction: systemInstruction,
-            input: textPrompt,
-            store: false,
-          });
-          rawOutput = fallbackInteraction.output_text?.trim() || '';
-        }
+        const interaction = await ai.interactions.create({
+          model: GEMINI_MODEL,
+          system_instruction: systemInstruction,
+          input: textPrompt,
+          store: false,
+        });
+        rawOutput = interaction.output_text?.trim() || '';
       }
 
       const validLrc = extractValidLrc(rawOutput);
@@ -1839,7 +1828,7 @@ const inFlightAiYoutubeSync = new Map<
   Promise<{ found: boolean; offsetSec: number; source: 'cache' | 'gemini-cached' | 'unavailable'; confidence?: number }>
 >();
 
-// --- Sincronia Automática com Gemini 2.5 Flash em Cache (1 única chamada por vídeo do YouTube) ---
+// --- Sincronia Automática com Gemini 3.5 Flash-Lite em Cache (1 única chamada por vídeo do YouTube) ---
 app.post('/api/ai/sync-youtube', requireAuth, lyricsAiLimiter, async (req: AuthenticatedRequest, res) => {
   const videoId = typeof req.body?.videoId === 'string' ? req.body.videoId.trim() : '';
   if (!SYNC_VIDEO_ID_REGEX.test(videoId)) {
@@ -1892,7 +1881,7 @@ app.post('/api/ai/sync-youtube', requireAuth, lyricsAiLimiter, async (req: Authe
       try {
         const youtubeUrl = `https://www.youtube.com/watch?v=${videoId}`;
         const interaction = await ai.interactions.create({
-          model: 'gemini-2.5-flash',
+          model: GEMINI_MODEL,
           input: [
             {
               type: 'video',

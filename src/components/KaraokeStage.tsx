@@ -440,7 +440,7 @@ export function KaraokeStage({
   const firstStageLyricText = stageLyrics[0]?.text ?? '';
   const firstStageLyricTimeSec = stageLyrics[0]?.timeSec ?? null;
 
-  // Resolve sincronia automática (cache 0ms primeiro; se vídeo inédito no YouTube, Gemini 2.5 Flash analisa 1x e salva em cache)
+  // Resolve sincronia automática (cache 0ms primeiro; se vídeo inédito no YouTube, Gemini 3.5 Flash-Lite analisa 1x e salva em cache)
   useEffect(() => {
     let cancelled = false;
     setSyncNotice(null);

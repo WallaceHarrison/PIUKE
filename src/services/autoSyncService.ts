@@ -140,7 +140,7 @@ export async function resolveAutomaticSync(params: {
 
 /**
  * Chama POST /api/ai/sync-youtube uma única vez para vídeos inéditos do YouTube.
- * O servidor usa Gemini 2.5 Flash para detectar o segundo exato do 1º verso e salva em cache permanente.
+ * O servidor usa Gemini 3.5 Flash-Lite para detectar o segundo exato do 1º verso e salva em cache permanente.
  */
 export async function requestAiYoutubeSync(params: {
   videoId: string;
@@ -149,9 +149,12 @@ export async function requestAiYoutubeSync(params: {
   durationSec?: number;
   token: string;
 }): Promise<AutoSyncState | null> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 10000);
   try {
     const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/ai/sync-youtube`, {
       method: 'POST',
+      signal: controller.signal,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${params.token}`,
@@ -187,6 +190,8 @@ export async function requestAiYoutubeSync(params: {
     };
   } catch {
     return null;
+  } finally {
+    window.clearTimeout(timeoutId);
   }
 }
 
