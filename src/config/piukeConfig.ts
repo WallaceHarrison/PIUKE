@@ -22,8 +22,7 @@ export interface ReactionAsset {
   offlineFallbackComment: string;
 }
 
-const DEFAULT_HOSTED_API_URL =
-  'https://ais-pre-ycgnrvgquiahpeanacbblb-817899216919.us-west2.run.app';
+const DEFAULT_HOSTED_API_URL = 'https://piuke.onrender.com';
 
 function resolveApiBaseUrl(): string {
   const envUrl = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
