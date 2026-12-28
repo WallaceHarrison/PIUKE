@@ -166,6 +166,15 @@ declare global {
 
 let ytApiPromise: Promise<YTGlobal> | null = null;
 
+function applyYoutubeIframeAttributes(container: HTMLElement | null): HTMLIFrameElement | null {
+  const iframe = container?.querySelector('iframe') ?? null;
+  if (iframe) {
+    iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+    iframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture; fullscreen');
+  }
+  return iframe;
+}
+
 function loadYouTubeIframeApi(): Promise<YTGlobal> {
   if (typeof window !== 'undefined' && window.YT?.Player) {
     return Promise.resolve(window.YT);
@@ -173,16 +182,48 @@ function loadYouTubeIframeApi(): Promise<YTGlobal> {
   if (ytApiPromise) return ytApiPromise;
 
   ytApiPromise = new Promise<YTGlobal>((resolve, reject) => {
+    let settled = false;
+    let pollIntervalId: number | null = null;
+    let timeoutId: number | null = null;
+
+    const cleanup = () => {
+      if (pollIntervalId !== null) {
+        window.clearInterval(pollIntervalId);
+        pollIntervalId = null;
+      }
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+
+    const resolveOnce = (yt: YTGlobal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(yt);
+    };
+
+    const rejectOnce = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      ytApiPromise = null;
+      reject(error);
+    };
+
     const existing = document.querySelector<HTMLScriptElement>(
       'script[src="https://www.youtube.com/iframe_api"]'
     );
     const prevCallback = window.onYouTubeIframeAPIReady;
     window.onYouTubeIframeAPIReady = () => {
-      if (prevCallback) prevCallback();
+      try {
+        if (prevCallback) prevCallback();
+      } catch {
+        // ignora erro em callback anterior
+      }
       if (window.YT?.Player) {
-        resolve(window.YT);
-      } else {
-        reject(new Error('Player oficial do YouTube indisponível.'));
+        resolveOnce(window.YT);
       }
     };
 
@@ -191,17 +232,25 @@ function loadYouTubeIframeApi(): Promise<YTGlobal> {
       script.src = 'https://www.youtube.com/iframe_api';
       script.async = true;
       script.onerror = () => {
-        ytApiPromise = null;
-        reject(new Error('Não foi possível carregar o player do YouTube.'));
+        script.remove();
+        rejectOnce(new Error('Não foi possível carregar a API oficial do YouTube.'));
       };
       document.head.appendChild(script);
     }
 
-    window.setTimeout(() => {
+    pollIntervalId = window.setInterval(() => {
       if (window.YT?.Player) {
-        resolve(window.YT);
+        resolveOnce(window.YT);
       }
-    }, 3500);
+    }, 200);
+
+    timeoutId = window.setTimeout(() => {
+      if (window.YT?.Player) {
+        resolveOnce(window.YT);
+      } else {
+        rejectOnce(new Error('Tempo esgotado (8s) ao carregar a API oficial do YouTube.'));
+      }
+    }, 8000);
   });
 
   return ytApiPromise;
@@ -334,6 +383,10 @@ export function KaraokeStage({
   const [prepError, setPrepError] = useState<string | null>(null);
   const [ytReady, setYtReady] = useState(false);
   const [ytEmbedError, setYtEmbedError] = useState<string | null>(null);
+  const [ytLoadingStage, setYtLoadingStage] = useState<
+    'Carregando API do YouTube...' | 'Montando player...' | 'Aguardando vídeo...'
+  >('Carregando API do YouTube...');
+  const [ytUseFallbackIframe, setYtUseFallbackIframe] = useState(false);
   const [sepProgress, setSepProgress] = useState<SeparationProgress | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -406,6 +459,7 @@ export function KaraokeStage({
 
   const ytContainerRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+  const ytReloadFnRef = useRef<(() => void) | null>(null);
 
   const playbackOffsetRef = useRef(0);
   const ctxStartTimeRef = useRef(0);
@@ -1357,6 +1411,8 @@ export function KaraokeStage({
     setPrepError(null);
     setYtEmbedError(null);
     setYtReady(false);
+    setYtUseFallbackIframe(false);
+    setYtLoadingStage('Carregando API do YouTube...');
 
     const AudioCtx =
       window.AudioContext ||
@@ -1405,111 +1461,245 @@ export function KaraokeStage({
       initMicrophoneRef.current();
 
       let destroyed = false;
-      loadYouTubeIframeApi()
-        .then((YT) => {
-          if (destroyed || !ytContainerRef.current) return;
-          ytContainerRef.current.innerHTML = '';
-          const mountEl = document.createElement('div');
-          mountEl.style.width = '100%';
-          mountEl.style.height = '100%';
-          ytContainerRef.current.appendChild(mountEl);
+      let attemptId = 0;
+      let fallbackTimer: number | null = null;
+      let iframeLoadTimer: number | null = null;
+      let fallbackUnlockTimer: number | null = null;
+      let pendingRafId: number | null = null;
+      let boundIframe: HTMLIFrameElement | null = null;
+      let boundIframeLoadHandler: (() => void) | null = null;
 
-          const player = new YT.Player(mountEl, {
-            videoId: song.youtubeVideoId!,
-            width: '100%',
-            height: '100%',
-            playerVars: {
-              autoplay: 1,
-              playsinline: 1,
-              rel: 0,
-              modestbranding: 1,
-              enablejsapi: 1,
-              origin: window.location.origin,
-            },
-            events: {
-              onReady: (ev) => {
-                if (destroyed) return;
-                setYtReady(true);
-                const dur = ev.target.getDuration();
-                if (Number.isFinite(dur) && dur > 0) {
-                  setDurationSec(dur);
-                  durationRef.current = dur;
-                }
-                try {
-                  ev.target.setVolume?.(Math.round(musicVolumeRef.current * 100));
-                } catch {
-                  // ignora caso player ainda esteja montando
-                }
-                try {
-                  ev.target.playVideo();
-                } catch {
-                  // autoplay pode exigir toque no celular
-                }
-              },
-              onStateChange: (ev) => {
-                if (destroyed) return;
-                if (ev.data === 1 || ev.data === 2 || ev.data === 3 || ev.data === 5) {
-                  setYtReady(true);
-                }
-                if (ev.data === 1) {
-                  isPlayingRef.current = true;
-                  setIsPlaying(true);
-                  initMicrophoneRef.current();
-                  const dur = ev.target.getDuration();
-                  if (Number.isFinite(dur) && dur > 0) {
-                    setDurationSec(dur);
-                    durationRef.current = dur;
-                  }
-                  const t = ev.target.getCurrentTime?.() ?? currentTimeRef.current;
-                  smoothClockRef.current.sync(t, true);
-                  tvBridge.send('STATE', {
-                    status: 'playing',
-                    title: song.title,
-                    artist: song.artist,
-                  });
-                } else if (ev.data === 2) {
-                  isPlayingRef.current = false;
-                  setIsPlaying(false);
-                  const t = ev.target.getCurrentTime?.() ?? currentTimeRef.current;
-                  smoothClockRef.current.sync(t, false);
-                  tvBridge.send('STATE', {
-                    status: 'paused',
-                    timeSec: currentTimeRef.current,
-                  });
-                } else if (ev.data === 0) {
-                  completePerformanceRef.current();
-                }
-              },
-              onError: (ev) => {
-                if (destroyed) return;
-                const blockedEmbed = ev.data === 101 || ev.data === 150;
-                setYtEmbedError(
-                  blockedEmbed
-                    ? 'O dono deste vídeo bloqueou a reprodução fora do YouTube. Volte e escolha outra versão karaokê nos resultados.'
-                    : 'Não foi possível reproduzir este vídeo do YouTube. Tente outra versão na busca.'
-                );
-              },
-            },
-          });
-
-          ytPlayerRef.current = player;
-        })
-        .catch((err) => {
-          if (!destroyed) {
-            setYtEmbedError((err as Error).message || 'Falha ao carregar player do YouTube.');
-          }
-        });
-
-      return () => {
-        destroyed = true;
-        abortController.abort();
-        isPlayingRef.current = false;
+      const clearAttemptResources = () => {
+        if (fallbackTimer !== null) {
+          window.clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        if (iframeLoadTimer !== null) {
+          window.clearTimeout(iframeLoadTimer);
+          iframeLoadTimer = null;
+        }
+        if (fallbackUnlockTimer !== null) {
+          window.clearTimeout(fallbackUnlockTimer);
+          fallbackUnlockTimer = null;
+        }
+        if (pendingRafId !== null) {
+          window.cancelAnimationFrame(pendingRafId);
+          pendingRafId = null;
+        }
+        if (boundIframe && boundIframeLoadHandler) {
+          boundIframe.removeEventListener('load', boundIframeLoadHandler);
+        }
+        boundIframe = null;
+        boundIframeLoadHandler = null;
         try {
           ytPlayerRef.current?.destroy();
         } catch {
           // ignore
         }
         ytPlayerRef.current = null;
+        if (ytContainerRef.current) {
+          ytContainerRef.current.innerHTML = '';
+        }
+      };
+
+      const activateFallbackIframe = () => {
+        if (destroyed) return;
+        attemptId += 1;
+        clearAttemptResources();
+        setYtEmbedError(null);
+        setYtUseFallbackIframe(true);
+        setYtLoadingStage('Aguardando vídeo...');
+        fallbackUnlockTimer = window.setTimeout(() => {
+          if (!destroyed) {
+            setYtReady(true);
+          }
+        }, 2000);
+      };
+
+      const mountYoutubePlayer = () => {
+        if (destroyed) return;
+        const myAttempt = ++attemptId;
+        clearAttemptResources();
+        setYtUseFallbackIframe(false);
+        setYtEmbedError(null);
+        setYtReady(false);
+        setYtLoadingStage('Carregando API do YouTube...');
+
+        let apiConnected = false;
+
+        // Timeout de segurança de 6s: se onReady não disparar, ativa iframe direto funcional
+        fallbackTimer = window.setTimeout(() => {
+          if (!destroyed && myAttempt === attemptId && !apiConnected) {
+            activateFallbackIframe();
+          }
+        }, 6000);
+
+        loadYouTubeIframeApi()
+          .then((YT) => {
+            if (destroyed || myAttempt !== attemptId) return;
+            setYtLoadingStage('Montando player...');
+
+            pendingRafId = window.requestAnimationFrame(() => {
+              pendingRafId = null;
+              if (destroyed || myAttempt !== attemptId || !ytContainerRef.current) return;
+
+              ytContainerRef.current.innerHTML = '';
+              const mountEl = document.createElement('div');
+              mountEl.style.width = '100%';
+              mountEl.style.height = '100%';
+              ytContainerRef.current.appendChild(mountEl);
+
+              const shouldSendOrigin =
+                typeof window !== 'undefined' &&
+                window.location.protocol === 'https:' &&
+                window.location.hostname !== 'localhost';
+
+              const playerVars: Record<string, string | number> = {
+                autoplay: 1,
+                playsinline: 1,
+                rel: 0,
+                modestbranding: 1,
+                enablejsapi: 1,
+                ...(shouldSendOrigin ? { origin: window.location.origin } : {}),
+              };
+
+              const player = new YT.Player(mountEl, {
+                videoId: song.youtubeVideoId!,
+                width: '100%',
+                height: '100%',
+                playerVars,
+                events: {
+                  onReady: (ev) => {
+                    if (destroyed || myAttempt !== attemptId) return;
+                    apiConnected = true;
+                    if (fallbackTimer !== null) {
+                      window.clearTimeout(fallbackTimer);
+                      fallbackTimer = null;
+                    }
+                    if (iframeLoadTimer !== null) {
+                      window.clearTimeout(iframeLoadTimer);
+                      iframeLoadTimer = null;
+                    }
+                    applyYoutubeIframeAttributes(ytContainerRef.current);
+                    setYtReady(true);
+                    const dur = ev.target.getDuration();
+                    if (Number.isFinite(dur) && dur > 0) {
+                      setDurationSec(dur);
+                      durationRef.current = dur;
+                    }
+                    try {
+                      ev.target.setVolume?.(Math.round(musicVolumeRef.current * 100));
+                    } catch {
+                      // ignora caso player ainda esteja montando
+                    }
+                    try {
+                      ev.target.playVideo();
+                    } catch {
+                      // autoplay pode exigir toque no celular
+                    }
+                  },
+                  onStateChange: (ev) => {
+                    if (destroyed || myAttempt !== attemptId) return;
+                    if (ev.data === 1 || ev.data === 2 || ev.data === 3 || ev.data === 5) {
+                      apiConnected = true;
+                      if (fallbackTimer !== null) {
+                        window.clearTimeout(fallbackTimer);
+                        fallbackTimer = null;
+                      }
+                      if (iframeLoadTimer !== null) {
+                        window.clearTimeout(iframeLoadTimer);
+                        iframeLoadTimer = null;
+                      }
+                      setYtReady(true);
+                    }
+                    if (ev.data === 1) {
+                      isPlayingRef.current = true;
+                      setIsPlaying(true);
+                      initMicrophoneRef.current();
+                      const dur = ev.target.getDuration();
+                      if (Number.isFinite(dur) && dur > 0) {
+                        setDurationSec(dur);
+                        durationRef.current = dur;
+                      }
+                      const t = ev.target.getCurrentTime?.() ?? currentTimeRef.current;
+                      smoothClockRef.current.sync(t, true);
+                      tvBridge.send('STATE', {
+                        status: 'playing',
+                        title: song.title,
+                        artist: song.artist,
+                      });
+                    } else if (ev.data === 2) {
+                      isPlayingRef.current = false;
+                      setIsPlaying(false);
+                      const t = ev.target.getCurrentTime?.() ?? currentTimeRef.current;
+                      smoothClockRef.current.sync(t, false);
+                      tvBridge.send('STATE', {
+                        status: 'paused',
+                        timeSec: currentTimeRef.current,
+                      });
+                    } else if (ev.data === 0) {
+                      completePerformanceRef.current();
+                    }
+                  },
+                  onError: (ev) => {
+                    if (destroyed || myAttempt !== attemptId) return;
+                    apiConnected = true;
+                    if (fallbackTimer !== null) {
+                      window.clearTimeout(fallbackTimer);
+                      fallbackTimer = null;
+                    }
+                    if (iframeLoadTimer !== null) {
+                      window.clearTimeout(iframeLoadTimer);
+                      iframeLoadTimer = null;
+                    }
+                    setYtReady(true);
+                    const blockedEmbed = ev.data === 101 || ev.data === 150;
+                    setYtEmbedError(
+                      blockedEmbed
+                        ? 'O dono deste vídeo bloqueou a reprodução fora do YouTube. Volte e escolha outra versão karaokê nos resultados.'
+                        : 'Não foi possível reproduzir este vídeo do YouTube. Tente outra versão na busca.'
+                    );
+                  },
+                },
+              });
+
+              ytPlayerRef.current = player;
+              setYtLoadingStage('Aguardando vídeo...');
+
+              const iframe = applyYoutubeIframeAttributes(ytContainerRef.current);
+              if (iframe) {
+                boundIframe = iframe;
+                boundIframeLoadHandler = () => {
+                  if (destroyed || myAttempt !== attemptId) return;
+                  if (iframeLoadTimer !== null) {
+                    window.clearTimeout(iframeLoadTimer);
+                  }
+                  iframeLoadTimer = window.setTimeout(() => {
+                    if (!destroyed && myAttempt === attemptId) {
+                      setYtReady(true);
+                    }
+                  }, 1500);
+                };
+                iframe.addEventListener('load', boundIframeLoadHandler);
+              }
+            });
+          })
+          .catch(() => {
+            if (!destroyed && myAttempt === attemptId) {
+              activateFallbackIframe();
+            }
+          });
+      };
+
+      ytReloadFnRef.current = mountYoutubePlayer;
+      mountYoutubePlayer();
+
+      return () => {
+        destroyed = true;
+        ytReloadFnRef.current = null;
+        abortController.abort();
+        isPlayingRef.current = false;
+        clearAttemptResources();
         stopMicrophone();
         musicGainRef.current?.disconnect();
         musicGainRef.current = null;
@@ -2078,13 +2268,39 @@ export function KaraokeStage({
                   </div>
                 ) : (
                   <>
-                    <div ref={ytContainerRef} className="w-full h-full" />
+                    <div
+                      ref={ytContainerRef}
+                      className={ytUseFallbackIframe ? 'hidden' : 'w-full h-full'}
+                    />
+                    {ytUseFallbackIframe && song.youtubeVideoId && (
+                      <>
+                        <iframe
+                          src={`https://www.youtube.com/embed/${encodeURIComponent(song.youtubeVideoId)}?autoplay=1&playsinline=1&rel=0&modestbranding=1`}
+                          title={song.title}
+                          className="w-full h-full border-0"
+                          referrerPolicy="strict-origin-when-cross-origin"
+                          allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                          allowFullScreen
+                          onLoad={() => setYtReady(true)}
+                        />
+                        {!focusMode && (
+                          <button
+                            type="button"
+                            onClick={() => ytReloadFnRef.current?.()}
+                            className="absolute top-2 right-2 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#0F172A]/85 hover:bg-[#0F172A] text-[11px] font-bold text-slate-100 border border-white/20 backdrop-blur-sm transition-colors"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Recarregar vídeo
+                          </button>
+                        )}
+                      </>
+                    )}
                     {!ytReady && (
                       <div className="absolute inset-0 bg-[#0F172A]/90 flex flex-col items-center justify-center gap-2 pointer-events-none">
                         <div className="w-7 h-7 rounded-full border-2 border-[#00D4FF] border-t-transparent animate-spin" />
                         {!focusMode && (
                           <span className="text-xs font-bold text-slate-200">
-                            Carregando vídeo oficial do YouTube...
+                            {ytLoadingStage}
                           </span>
                         )}
                       </div>
