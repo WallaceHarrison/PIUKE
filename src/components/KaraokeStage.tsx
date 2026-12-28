@@ -844,6 +844,86 @@ export function KaraokeStage({
     tvBridge.send('STATE', { status: 'paused', timeSec: playbackOffsetRef.current });
   }, [isYoutube, stopScheduledAudio, tvBridge]);
 
+  const seekToTime = useCallback(
+    (targetSec: number) => {
+      const maxDur = Math.max(0, durationRef.current);
+      const clamped = Math.max(0, Math.min(maxDur > 0.4 ? maxDur - 0.3 : maxDur, targetSec));
+      finishedRef.current = false;
+      lastSentLyricIdxRef.current = -1;
+      lastSampleTimeRef.current = -1;
+
+      if (isYoutube) {
+        try {
+          ytPlayerRef.current?.seekTo(clamped, true);
+        } catch {
+          // ignora se player ainda está inicializando
+        }
+        currentTimeRef.current = clamped;
+        setCurrentTime(clamped);
+        setSmoothClockSec(clamped);
+        smoothClockRef.current.sync(clamped, isPlayingRef.current);
+        return;
+      }
+
+      playbackOffsetRef.current = clamped;
+      currentTimeRef.current = clamped;
+      setCurrentTime(clamped);
+      setSmoothClockSec(clamped);
+      smoothClockRef.current.sync(clamped, isPlayingRef.current);
+
+      const ctx = audioCtxRef.current;
+      if (ctx && isPlayingRef.current) {
+        stopScheduledAudio();
+        ctxStartTimeRef.current = ctx.currentTime;
+        scheduleReadyChunks();
+      }
+    },
+    [isYoutube, scheduleReadyChunks, stopScheduledAudio]
+  );
+
+  // Mantém a tela sempre acesa enquanto o palco estiver aberto (Screen Wake Lock + reaquisição ao voltar para a aba)
+  useEffect(() => {
+    let sentinel: { release: () => Promise<void> } | null = null;
+    let disposed = false;
+
+    const requestWakeLock = async () => {
+      if (disposed) return;
+      try {
+        const navWithWake = navigator as Navigator & {
+          wakeLock?: {
+            request: (type: 'screen') => Promise<{ release: () => Promise<void> }>;
+          };
+        };
+        if (navWithWake.wakeLock && typeof navWithWake.wakeLock.request === 'function') {
+          const acquired = await navWithWake.wakeLock.request('screen');
+          if (disposed) {
+            acquired.release().catch(() => {});
+          } else {
+            sentinel = acquired;
+          }
+        }
+      } catch {
+        // Navegador ou economia extrema de bateria recusou o Wake Lock
+      }
+    };
+
+    requestWakeLock();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        requestWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      sentinel?.release().catch(() => {});
+      sentinel = null;
+    };
+  }, []);
+
   const handleReplay = useCallback(async () => {
     if (!isYoutube) {
       stopScheduledAudio();
@@ -1382,7 +1462,7 @@ export function KaraokeStage({
             <X className="w-5 h-5" />
           </button>
 
-          {/* Thick Gamified Progress Bar + Song Title */}
+          {/* Thick Gamified Clickable Progress Bar + -10s / +10s + Song Title */}
           <div className="flex-1 min-w-0 space-y-1">
             <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
               <span className="text-[#0F172A] truncate">{song.title}</span>
@@ -1390,11 +1470,47 @@ export function KaraokeStage({
                 {formatClock(currentTime)}/{formatClock(durationSec)}
               </span>
             </div>
-            <div className="w-full h-3.5 rounded-full bg-[#E2E8F0] overflow-hidden border border-[#CBD5E1]">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => seekToTime(currentTimeRef.current - 10)}
+                aria-label="Voltar 10 segundos"
+                className="min-h-[26px] px-1.5 rounded-lg bg-[#F4F7FA] border border-[#CBD5E1] text-[10px] font-mono font-extrabold text-[#0F172A] hover:border-[#00D4FF] active:scale-95 transition-all shrink-0"
+              >
+                -10s
+              </button>
               <div
-                className="h-full rounded-full bg-gradient-to-r from-[#00D4FF] via-[#FFE600] to-[#F59E0B] transition-[width] duration-150"
-                style={{ width: `${Math.max(3, progressPct)}%` }}
-              />
+                role="slider"
+                tabIndex={0}
+                aria-label="Avançar ou voltar na música"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(durationSec)}
+                aria-valuenow={Math.round(currentTime)}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  if (rect.width <= 0 || durationSec <= 0) return;
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                  seekToTime(ratio * durationSec);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') seekToTime(currentTimeRef.current - 5);
+                  if (e.key === 'ArrowRight') seekToTime(currentTimeRef.current + 5);
+                }}
+                className="flex-1 h-3.5 rounded-full bg-[#E2E8F0] overflow-hidden border border-[#CBD5E1] cursor-pointer"
+              >
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#00D4FF] via-[#FFE600] to-[#F59E0B] transition-[width] duration-150 pointer-events-none"
+                  style={{ width: `${Math.max(3, progressPct)}%` }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => seekToTime(currentTimeRef.current + 10)}
+                aria-label="Avançar 10 segundos"
+                className="min-h-[26px] px-1.5 rounded-lg bg-[#F4F7FA] border border-[#CBD5E1] text-[10px] font-mono font-extrabold text-[#0F172A] hover:border-[#00D4FF] active:scale-95 transition-all shrink-0"
+              >
+                +10s
+              </button>
             </div>
           </div>
 

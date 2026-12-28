@@ -27,12 +27,18 @@ import {
   DIFFICULTY_LABELS,
 } from './config/piukeConfig';
 import {
+  ApiHttpError,
   BootstrapStatus,
   cleanSongMetadataWithGemini,
+  clearSavedSession,
   consumeSongCredit,
   fetchBootstrapStatus,
+  fetchCurrentUser,
   generateLyricsWithGemini,
+  loadSavedSession,
   logoutUser,
+  pingServerHealth,
+  saveSession,
   searchYouTubeSongs,
   UserSession,
   YouTubeSearchResult,
@@ -126,8 +132,10 @@ const CURATED_COLLECTIONS = [
 ];
 
 export default function App() {
+  const initialSavedSession = useMemo(() => loadSavedSession(), []);
   const [bootstrap, setBootstrap] = useState<BootstrapStatus | null>(null);
-  const [session, setSession] = useState<UserSession | null>(null);
+  const [session, setSession] = useState<UserSession | null>(initialSavedSession);
+  const persistSessionRef = useRef<boolean>(Boolean(initialSavedSession));
   const [viewMode, setViewMode] = useState<ViewMode>('hub');
   const [activeTab, setActiveTab] = useState<MainMobileTab>('home');
   const [showAdminPanel, setShowAdminPanel] = useState(false);
@@ -162,7 +170,7 @@ export default function App() {
   const [showTvModal, setShowTvModal] = useState(false);
   const [showMediaModal, setShowMediaModal] = useState(false);
   const [showAndroidModal, setShowAndroidModal] = useState(false);
-  const [showIntro, setShowIntro] = useState(true);
+  const [showIntro, setShowIntro] = useState(() => !initialSavedSession);
   const [introRevealSignal, setIntroRevealSignal] = useState(0);
   const [tvStatus, setTvStatus] = useState<TvConnectionStatus>('disconnected');
   const [tvStatusDetail, setTvStatusDetail] = useState<string | undefined>(undefined);
@@ -184,12 +192,116 @@ export default function App() {
     return () => bridge.disconnect();
   }, []);
 
+  // Ping silencioso ao abrir o app para ir acordando o servidor Render + validação silenciosa da sessão salva
   useEffect(() => {
+    let cancelled = false;
+
+    pingServerHealth().catch(() => {});
+
     fetchBootstrapStatus()
-      .then(setBootstrap)
+      .then((data) => {
+        if (!cancelled) setBootstrap(data);
+      })
       .catch(() => {});
 
-    loadAllCustomMediaUrls().then(setCustomMedia);
+    loadAllCustomMediaUrls().then((urls) => {
+      if (!cancelled) setCustomMedia(urls);
+    });
+
+    if (initialSavedSession?.token) {
+      fetchCurrentUser(initialSavedSession.token)
+        .then((freshSession) => {
+          if (cancelled) return;
+          setSession(freshSession);
+          if (persistSessionRef.current) {
+            saveSession(freshSession);
+          }
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          const apiErr = err as ApiHttpError;
+          // NUNCA desloga por erro de rede, timeout ou Render acordando (502/503);
+          // remove a sessão salva APENAS se o servidor responder explicitamente 401.
+          if (apiErr?.status === 401) {
+            clearSavedSession();
+            persistSessionRef.current = false;
+            setSession(null);
+            setViewMode('hub');
+            setShowIntro(false);
+          }
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialSavedSession]);
+
+  // Mantém sessão persistida sincronizada quando plano ou créditos mudam
+  useEffect(() => {
+    if (session && persistSessionRef.current) {
+      saveSession(session);
+    }
+  }, [session]);
+
+  // Tratamento seguro do botão/gesto Voltar do Android (fecha modais ou sai do palco sem encerrar o app)
+  const backGuardActiveRef = useRef(false);
+  const backStateRef = useRef({
+    viewMode,
+    showAdminPanel,
+    showPixModal,
+    showTvModal,
+    showMediaModal,
+    showAndroidModal,
+  });
+  backStateRef.current = {
+    viewMode,
+    showAdminPanel,
+    showPixModal,
+    showTvModal,
+    showMediaModal,
+    showAndroidModal,
+  };
+
+  const hasOpenBackLayer =
+    showAndroidModal ||
+    showMediaModal ||
+    showTvModal ||
+    showPixModal ||
+    showAdminPanel ||
+    viewMode !== 'hub';
+
+  useEffect(() => {
+    if (hasOpenBackLayer && !backGuardActiveRef.current) {
+      try {
+        window.history.pushState({ piukeBackGuard: true }, '');
+        backGuardActiveRef.current = true;
+      } catch {
+        // ignora ambientes sem history API
+      }
+    }
+  }, [hasOpenBackLayer]);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      backGuardActiveRef.current = false;
+      const st = backStateRef.current;
+      if (st.showAndroidModal) {
+        setShowAndroidModal(false);
+      } else if (st.showMediaModal) {
+        setShowMediaModal(false);
+      } else if (st.showTvModal) {
+        setShowTvModal(false);
+      } else if (st.showPixModal) {
+        setShowPixModal(false);
+      } else if (st.showAdminPanel) {
+        setShowAdminPanel(false);
+      } else if (st.viewMode === 'stage' || st.viewMode === 'scorecard') {
+        setViewMode('hub');
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
   const demoSongs: ActiveSongItem[] = useMemo(
@@ -256,6 +368,41 @@ export default function App() {
     async (song: ActiveSongItem, isReplay = false) => {
       if (!session) return;
       triggerTactileFeedback('medium');
+
+      const hasValidActivePlan =
+        session.planStatus === 'active' &&
+        (!session.validUntil || new Date(session.validUntil).getTime() > Date.now());
+      const isLocalOrDemo = song.sourceType === 'demo' || song.sourceType === 'file';
+      const canFallbackOffline =
+        session.role === 'admin' ||
+        hasValidActivePlan ||
+        (isLocalOrDemo && session.trialSongsRemaining > 0);
+
+      const openStageNow = () => {
+        setActiveSong(song);
+        setLastScore(null);
+        setLastRewards(null);
+        setViewMode('stage');
+      };
+
+      // Se estiver sem internet e apto para modo offline (demo/arquivo local ou admin/assinante), abre direto!
+      if (typeof navigator !== 'undefined' && navigator.onLine === false && canFallbackOffline) {
+        if (session.role !== 'admin' && !hasValidActivePlan && !isReplay) {
+          setSession((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  trialSongsRemaining: Math.max(0, prev.trialSongsRemaining - 1),
+                  planStatus: prev.trialSongsRemaining - 1 <= 0 ? 'expired' : prev.planStatus,
+                }
+              : prev
+          );
+        }
+        showToast('Modo offline ativo — abrindo faixa local/demo no palco!');
+        openStageNow();
+        return;
+      }
+
       try {
         const usage = await consumeSongCredit(session.token, song.key);
         setSession((prev) =>
@@ -278,12 +425,39 @@ export default function App() {
           showToast('Replay gratuito na sessão — nenhum crédito descontado.');
         }
 
-        setActiveSong(song);
-        setLastScore(null);
-        setLastRewards(null);
-        setViewMode('stage');
+        openStageNow();
       } catch (err) {
-        showToast((err as Error).message || 'Erro ao iniciar a faixa.');
+        const apiErr = err as ApiHttpError;
+        if (apiErr?.status === 401) {
+          clearSavedSession();
+          persistSessionRef.current = false;
+          setSession(null);
+          setViewMode('hub');
+          showToast('Sua sessão foi encerrada. Faça login novamente.');
+          return;
+        }
+
+        // Falha de rede / Render acordando: libera palco automaticamente para admin, assinante ativo ou faixa local/demo com créditos
+        if (canFallbackOffline) {
+          if (session.role !== 'admin' && !hasValidActivePlan && !isReplay) {
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    trialSongsRemaining: Math.max(0, prev.trialSongsRemaining - 1),
+                    planStatus: prev.trialSongsRemaining - 1 <= 0 ? 'expired' : prev.planStatus,
+                  }
+                : prev
+            );
+          }
+          if (isLocalOrDemo) {
+            showToast('Servidor acordando ou offline — abrindo faixa local/demo no palco!');
+          }
+          openStageNow();
+          return;
+        }
+
+        showToast(apiErr?.message || 'Erro ao iniciar a faixa.');
       }
     },
     [session, showToast]
@@ -500,6 +674,8 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    clearSavedSession();
+    persistSessionRef.current = false;
     if (session) {
       await logoutUser(session.token);
     }
@@ -520,7 +696,13 @@ export default function App() {
         <LoginView
           bootstrap={bootstrap}
           customMedia={customMedia}
-          onAuthenticated={(newSession) => {
+          onAuthenticated={(newSession, rememberMe = true) => {
+            persistSessionRef.current = rememberMe;
+            if (rememberMe) {
+              saveSession(newSession);
+            } else {
+              clearSavedSession();
+            }
             setSession(newSession);
             setViewMode('hub');
             setActiveTab('home');

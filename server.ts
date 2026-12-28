@@ -45,6 +45,7 @@ interface StoredUser {
   resetCodeHash?: string | null;
   resetExpiresAt?: number | null;
   resetAttempts?: number;
+  tokenVersion?: number;
   createdAt: string;
 }
 
@@ -126,6 +127,10 @@ function loadDb(): DatabaseSchema {
         email: u.email || `${u.username}@piuke.local`,
         emailVerified: u.emailVerified ?? true,
         planType: u.planType ?? null,
+        tokenVersion:
+          typeof u.tokenVersion === 'number' && u.tokenVersion >= 1
+            ? Math.floor(u.tokenVersion)
+            : 1,
       };
     }
     return {
@@ -154,7 +159,76 @@ function saveDb(db: DatabaseSchema): void {
 }
 
 const db: DatabaseSchema = loadDb();
-const activeSessions = new Map<string, ActiveSession>();
+// Controle de replay gratuito por usuário na sessão em RAM (nunca bloqueia autenticação após restart do Render)
+const sessionSongsByUser = new Map<string, Set<string>>();
+
+function getSessionSecret(): string {
+  return (
+    (process.env.PIUKE_SESSION_SECRET || '').trim() ||
+    ENV_ADMIN_PASS ||
+    db.adminClaimedHash ||
+    'piuke-fallback-secret'
+  );
+}
+
+interface SignedTokenPayload {
+  u: string;
+  r: 'admin' | 'user';
+  v: number;
+  iat: number;
+}
+
+function signSessionToken(payload: SignedTokenPayload): string {
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifySessionToken(token: string): SignedTokenPayload | null {
+  if (!token || typeof token !== 'string' || token.length > 1024) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  const providedBuf = Buffer.from(sigB64, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) return null;
+  if (!crypto.timingSafeEqual(providedBuf, expectedBuf)) return null;
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as Partial<SignedTokenPayload>;
+    if (
+      typeof parsed.u !== 'string' ||
+      !parsed.u ||
+      (parsed.r !== 'admin' && parsed.r !== 'user') ||
+      typeof parsed.v !== 'number' ||
+      !Number.isFinite(parsed.v) ||
+      parsed.v < 1 ||
+      typeof parsed.iat !== 'number' ||
+      !Number.isFinite(parsed.iat)
+    ) {
+      return null;
+    }
+    return {
+      u: parsed.u,
+      r: parsed.r,
+      v: Math.floor(parsed.v),
+      iat: parsed.iat,
+    };
+  } catch {
+    return null;
+  }
+}
 
 function hashSecret(value: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -215,11 +289,12 @@ function findUserByIdentifier(identifier: string): StoredUser | undefined {
 }
 
 function revokeAllUserSessions(username: string): void {
-  for (const [token, sess] of activeSessions.entries()) {
-    if (sess.username === username) {
-      activeSessions.delete(token);
-    }
+  const user = username === ADMIN_USER ? ensureAdminRecord() : db.users[username];
+  if (user) {
+    user.tokenVersion = (user.tokenVersion ?? 1) + 1;
+    saveDb(db);
   }
+  sessionSongsByUser.delete(username);
 }
 
 function computeEffectivePlanStatus(user: StoredUser): PlanStatus {
@@ -248,27 +323,26 @@ function serializeUserSession(user: StoredUser, token: string) {
   };
 }
 
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-
-function pruneExpiredSessions(now = Date.now()): void {
-  for (const [token, sess] of activeSessions.entries()) {
-    if (now - sess.createdAt > SESSION_TTL_MS) {
-      activeSessions.delete(token);
-    }
-  }
-}
-
 function issueSession(username: string): string {
-  if (activeSessions.size > 500) {
-    pruneExpiredSessions();
+  const user = username === ADMIN_USER ? ensureAdminRecord() : db.users[username];
+  const role: 'admin' | 'user' = user?.role === 'admin' ? 'admin' : 'user';
+  const tokenVersion =
+    typeof user?.tokenVersion === 'number' && user.tokenVersion >= 1
+      ? Math.floor(user.tokenVersion)
+      : 1;
+  if (user && user.tokenVersion !== tokenVersion) {
+    user.tokenVersion = tokenVersion;
+    saveDb(db);
   }
-  const token = crypto.randomBytes(32).toString('base64url');
-  activeSessions.set(token, {
-    username,
-    createdAt: Date.now(),
-    sessionSongs: new Set<string>(),
+  if (!sessionSongsByUser.has(username)) {
+    sessionSongsByUser.set(username, new Set<string>());
+  }
+  return signSessionToken({
+    u: username,
+    r: role,
+    v: tokenVersion,
+    iat: Date.now(),
   });
-  return token;
 }
 
 function getAdminConfiguredState(): { hasEnvPass: boolean; needsClaim: boolean } {
@@ -289,9 +363,12 @@ function ensureAdminRecord(): StoredUser {
       planType: null,
       trialSongsRemaining: 999999,
       validUntil: null,
+      tokenVersion: 1,
       createdAt: new Date().toISOString(),
     };
     saveDb(db);
+  } else if (typeof db.users[ADMIN_USER].tokenVersion !== 'number') {
+    db.users[ADMIN_USER].tokenVersion = 1;
   }
   return db.users[ADMIN_USER];
 }
@@ -426,24 +503,43 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
     return;
   }
   const token = authHeader.slice(7).trim();
-  const session = activeSessions.get(token);
-  if (!session) {
-    res.status(401).json({ error: 'Sessão expirada. Faça login novamente.' });
+  const payload = verifySessionToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Sessão inválida ou expirada. Faça login novamente.' });
     return;
   }
-  if (Date.now() - session.createdAt > SESSION_TTL_MS) {
-    activeSessions.delete(token);
-    res.status(401).json({ error: 'Sessão expirada. Faça login novamente.' });
-    return;
-  }
-  const user = db.users[session.username];
+
+  // Após restart/hibernação do Render, garante o registro admin automaticamente
+  const user =
+    payload.r === 'admin' && payload.u === ADMIN_USER
+      ? ensureAdminRecord()
+      : db.users[payload.u];
   if (!user) {
-    activeSessions.delete(token);
     res.status(401).json({ error: 'Conta não encontrada.' });
     return;
   }
+
+  const currentVersion =
+    typeof user.tokenVersion === 'number' && user.tokenVersion >= 1
+      ? Math.floor(user.tokenVersion)
+      : 1;
+  if (payload.v !== currentVersion) {
+    res.status(401).json({ error: 'Sessão encerrada. Faça login novamente.' });
+    return;
+  }
+
+  let sessionSongs = sessionSongsByUser.get(user.username);
+  if (!sessionSongs) {
+    sessionSongs = new Set<string>();
+    sessionSongsByUser.set(user.username, sessionSongs);
+  }
+
   req.authUser = user;
-  req.authSession = session;
+  req.authSession = {
+    username: user.username,
+    createdAt: payload.iat,
+    sessionSongs,
+  };
   req.authToken = token;
   next();
 }
@@ -524,9 +620,11 @@ app.set('trust proxy', 1);
 const ALLOWED_CORS_ORIGINS = new Set<string>(
   [
     'https://localhost',
+    'http://localhost',
     'capacitor://localhost',
     'http://localhost:3000',
     process.env.APP_URL || '',
+    process.env.RENDER_EXTERNAL_URL || '',
   ]
     .map((o) => o.trim().replace(/\/+$/, ''))
     .filter((o) => /^https?:\/\/|^capacitor:\/\//i.test(o))
@@ -930,8 +1028,8 @@ app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
 });
 
 app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
-  if (req.authToken) {
-    activeSessions.delete(req.authToken);
+  if (req.authUser) {
+    revokeAllUserSessions(req.authUser.username);
   }
   res.json({ ok: true });
 });

@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Eye,
+  EyeOff,
   KeyRound,
   Lock,
   Mail,
@@ -46,7 +48,7 @@ type AuthStep =
 interface LoginViewProps {
   bootstrap: BootstrapStatus | null;
   customMedia: Partial<Record<CustomMediaSlot, string>>;
-  onAuthenticated: (session: UserSession) => void;
+  onAuthenticated: (session: UserSession, rememberMe?: boolean) => void;
   onOpenAndroidInstall?: () => void;
   onReplayIntro?: () => void;
   /** Dispara flash suave de abertura dos holofotes quando o vídeo de intro termina */
@@ -70,6 +72,9 @@ export function LoginView({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [passwordConfirm, setPasswordConfirm] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showPasswordConfirm, setShowPasswordConfirm] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
   const [otpCode, setOtpCode] = useState('');
   const [previewCode, setPreviewCode] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -208,6 +213,8 @@ export function LoginView({
   const resetMessages = () => {
     setError(null);
     setInfo(null);
+    setShowPassword(false);
+    setShowPasswordConfirm(false);
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -217,7 +224,7 @@ export function LoginView({
     setLoading(true);
     try {
       const session = await loginUser(identifier, password);
-      onAuthenticated(session);
+      onAuthenticated(session, rememberMe);
     } catch (err) {
       const typed = err as Error & {
         needsAdminClaim?: boolean;
@@ -279,7 +286,7 @@ export function LoginView({
     setLoading(true);
     try {
       const session = await verifyEmailCode(email, otpCode);
-      onAuthenticated(session);
+      onAuthenticated(session, true);
     } catch (err) {
       setError((err as Error).message || 'Código inválido.');
     } finally {
@@ -365,7 +372,7 @@ export function LoginView({
     setLoading(true);
     try {
       const session = await claimAdminAccount(password);
-      onAuthenticated(session);
+      onAuthenticated(session, true);
     } catch (err) {
       setError((err as Error).message || 'Erro ao configurar senha admin.');
     } finally {
@@ -376,8 +383,14 @@ export function LoginView({
   const inputClass =
     'w-full h-11 pl-10 pr-3.5 rounded-2xl bg-[#050A18]/75 border border-cyan-400/25 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00D4FF] focus:bg-[#050A18]/95 transition-colors';
 
+  const passwordInputClass =
+    'w-full h-11 pl-10 pr-11 rounded-2xl bg-[#050A18]/75 border border-cyan-400/25 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00D4FF] focus:bg-[#050A18]/95 transition-colors';
+
   const simpleInputClass =
     'w-full h-11 px-3.5 rounded-2xl bg-[#050A18]/75 border border-cyan-400/25 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00D4FF] focus:bg-[#050A18]/95 transition-colors';
+
+  const simplePasswordInputClass =
+    'w-full h-11 pl-3.5 pr-10 rounded-2xl bg-[#050A18]/75 border border-cyan-400/25 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00D4FF] focus:bg-[#050A18]/95 transition-colors';
 
   return (
     <div className="relative min-h-screen-safe bg-[#050814] text-white overflow-x-hidden">
@@ -566,17 +579,37 @@ export function LoginView({
                       <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                       <input
                         id="login-pass"
-                        type="password"
+                        type={showPassword ? 'text' : 'password'}
                         required
                         minLength={4}
                         autoComplete="current-password"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="Sua senha"
-                        className={inputClass}
+                        className={passwordInputClass}
                       />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                        className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-slate-400 hover:text-[#00D4FF] transition-colors"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
                     </div>
                   </div>
+
+                  <label className="flex items-center gap-2 pt-0.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="w-4 h-4 accent-[#00D4FF] rounded cursor-pointer"
+                    />
+                    <span className="text-[11px] font-bold text-slate-200">
+                      Manter conectado neste aparelho
+                    </span>
+                  </label>
                 </div>
 
                 {error && (
@@ -683,16 +716,26 @@ export function LoginView({
                       >
                         Senha
                       </label>
-                      <input
-                        id="reg-pass"
-                        type="password"
-                        required
-                        minLength={6}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Mín. 6 díg."
-                        className={simpleInputClass}
-                      />
+                      <div className="relative">
+                        <input
+                          id="reg-pass"
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="Mín. 6 díg."
+                          className={simplePasswordInputClass}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((v) => !v)}
+                          aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                          className="absolute right-0.5 top-1/2 -translate-y-1/2 min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-[#00D4FF]"
+                        >
+                          {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
                     </div>
                     <div>
                       <label
@@ -701,16 +744,26 @@ export function LoginView({
                       >
                         Confirmar
                       </label>
-                      <input
-                        id="reg-pass-confirm"
-                        type="password"
-                        required
-                        minLength={6}
-                        value={passwordConfirm}
-                        onChange={(e) => setPasswordConfirm(e.target.value)}
-                        placeholder="Repita"
-                        className={simpleInputClass}
-                      />
+                      <div className="relative">
+                        <input
+                          id="reg-pass-confirm"
+                          type={showPasswordConfirm ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          value={passwordConfirm}
+                          onChange={(e) => setPasswordConfirm(e.target.value)}
+                          placeholder="Repita"
+                          className={simplePasswordInputClass}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPasswordConfirm((v) => !v)}
+                          aria-label={showPasswordConfirm ? 'Ocultar confirmação' : 'Mostrar confirmação'}
+                          className="absolute right-0.5 top-1/2 -translate-y-1/2 min-w-[34px] min-h-[34px] flex items-center justify-center rounded-lg text-slate-400 hover:text-[#00D4FF]"
+                        >
+                          {showPasswordConfirm ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -926,26 +979,46 @@ export function LoginView({
                     placeholder="Código 6 dígitos"
                     className="w-full h-11 px-4 rounded-2xl bg-[#050A18]/80 border border-cyan-400/30 font-mono text-lg tracking-[0.35em] text-center text-white placeholder:text-slate-500 focus:outline-none focus:border-[#00D4FF]"
                   />
-                  <input
-                    id="reset-pass"
-                    type="password"
-                    required
-                    minLength={6}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Nova senha (mín. 6 caracteres)"
-                    className={simpleInputClass}
-                  />
-                  <input
-                    id="reset-pass-confirm"
-                    type="password"
-                    required
-                    minLength={6}
-                    value={passwordConfirm}
-                    onChange={(e) => setPasswordConfirm(e.target.value)}
-                    placeholder="Confirmar nova senha"
-                    className={simpleInputClass}
-                  />
+                  <div className="relative">
+                    <input
+                      id="reset-pass"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Nova senha (mín. 6 caracteres)"
+                      className={simplePasswordInputClass}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Ocultar nova senha' : 'Mostrar nova senha'}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-slate-400 hover:text-[#00D4FF]"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <input
+                      id="reset-pass-confirm"
+                      type={showPasswordConfirm ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={passwordConfirm}
+                      onChange={(e) => setPasswordConfirm(e.target.value)}
+                      placeholder="Confirmar nova senha"
+                      className={simplePasswordInputClass}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPasswordConfirm((v) => !v)}
+                      aria-label={showPasswordConfirm ? 'Ocultar confirmação' : 'Mostrar confirmação'}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-slate-400 hover:text-[#00D4FF]"
+                    >
+                      {showPasswordConfirm ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 {error && (
@@ -983,26 +1056,46 @@ export function LoginView({
                 </div>
 
                 <div className="space-y-2.5">
-                  <input
-                    id="admin-pass"
-                    type="password"
-                    required
-                    minLength={6}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Nova senha admin (mín. 6 caracteres)"
-                    className={simpleInputClass}
-                  />
-                  <input
-                    id="admin-pass-confirm"
-                    type="password"
-                    required
-                    minLength={6}
-                    value={passwordConfirm}
-                    onChange={(e) => setPasswordConfirm(e.target.value)}
-                    placeholder="Confirmar senha"
-                    className={simpleInputClass}
-                  />
+                  <div className="relative">
+                    <input
+                      id="admin-pass"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Nova senha admin (mín. 6 caracteres)"
+                      className={simplePasswordInputClass}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Ocultar senha admin' : 'Mostrar senha admin'}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-slate-400 hover:text-[#00D4FF]"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <input
+                      id="admin-pass-confirm"
+                      type={showPasswordConfirm ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={passwordConfirm}
+                      onChange={(e) => setPasswordConfirm(e.target.value)}
+                      placeholder="Confirmar senha"
+                      className={simplePasswordInputClass}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPasswordConfirm((v) => !v)}
+                      aria-label={showPasswordConfirm ? 'Ocultar confirmação' : 'Mostrar confirmação'}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-slate-400 hover:text-[#00D4FF]"
+                    >
+                      {showPasswordConfirm ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 {error && (
