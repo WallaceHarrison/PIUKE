@@ -835,3 +835,101 @@ export async function generateLyricsWithGemini(
   }
   return { lrc: data.lrc, source: 'gemini' };
 }
+
+export interface PreparedCloudStems {
+  trackId: string;
+  instrumentalUrl: string;
+  vocalsUrl: string;
+  cached: boolean;
+  expiresAt: string;
+}
+
+export async function prepareCloudStems(
+  token: string,
+  payload: { trackId: string; audioUrl?: string; durationSec?: number }
+): Promise<PreparedCloudStems> {
+  const res = await fetchWithRenderRetry('/api/karaoke/prepare', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await safeJson<PreparedCloudStems & { error?: string }>(res);
+  if (!res.ok || !data?.instrumentalUrl) {
+    const isRenderHtml503 = isRenderWakeStatus(res.status) && !data?.error;
+    throw createApiError(
+      isRenderHtml503
+        ? SERVER_WAKING_MSG
+        : data?.error || 'Não foi possível preparar o instrumental em nuvem agora.',
+      res.status,
+      isRenderHtml503
+    );
+  }
+  return data;
+}
+
+export interface PartyQueueItemDto {
+  id: string;
+  singerName: string;
+  title: string;
+  artist: string;
+  youtubeVideoId?: string;
+  thumbnail?: string;
+  durationSec?: number;
+  addedAt: string;
+}
+
+export interface PartySessionDto {
+  sessionId: string;
+  hostUsername: string;
+  queue: PartyQueueItemDto[];
+}
+
+export async function createPartySession(token: string): Promise<PartySessionDto> {
+  const res = await fetchWithRenderRetry('/api/party/create', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await safeJson<PartySessionDto & { error?: string }>(res);
+  if (!res.ok || !data?.sessionId) {
+    throw createApiError(
+      isRenderWakeStatus(res.status)
+        ? SERVER_WAKING_MSG
+        : data?.error || 'Não foi possível abrir a sala de festa por QR Code.',
+      res.status,
+      isRenderWakeStatus(res.status)
+    );
+  }
+  return data;
+}
+
+export async function fetchPartyQueue(sessionId: string): Promise<PartySessionDto | null> {
+  try {
+    const res = await fetch(apiUrl(`/api/party/${encodeURIComponent(sessionId)}/queue`));
+    if (!res.ok) return null;
+    return await safeJson<PartySessionDto>(res);
+  } catch {
+    return null;
+  }
+}
+
+export async function removePartyQueueItem(
+  token: string,
+  sessionId: string,
+  itemId: string
+): Promise<void> {
+  try {
+    await fetch(
+      apiUrl(`/api/party/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`),
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+  } catch {
+    // ignora falha transitória
+  }
+}
+

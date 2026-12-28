@@ -3,8 +3,6 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
-  Eye,
-  EyeOff,
   FileEdit,
   Flag,
   Loader2,
@@ -20,13 +18,33 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   Difficulty,
   DIFFICULTY_LABELS,
   getReactionForScore,
 } from '../config/piukeConfig';
+import {
+  isPhaseRemovalSupported,
+  YOUTUBE_PHASE_BLOCKED_TOOLTIP,
+} from '../audio/phaseVocalRemover';
+import {
+  DualStemUrls,
+  PreloadedTrackMeta,
+  QueuePreloadCandidate,
+  useDualStemPlayer,
+  useQueuePreloader,
+} from '../hooks/useDualStemPlayer';
 import { generateLyricsWithGemini } from '../services/apiClient';
+import {
+  evaluateSyncDurationWarning,
+  loadTrackLyricOffset,
+  LyricsSource,
+  MAX_DURATION_SECONDS,
+  saveTrackLyricOffset,
+  transcribeLyricsWithGroq,
+} from '../services/lyricsEngine';
 import {
   encodeAudioToMono8kWavBase64,
   getCachedTrack,
@@ -64,6 +82,7 @@ import {
 } from '../services/autoSyncService';
 import { TvBridgeClient, TvConnectionStatus } from '../services/tvSync';
 import { CustomMediaSlot } from '../utils/customMediaStore';
+import { KaraokeLyricsView } from './KaraokeLyricsView';
 import { MelodyCanvas } from './MelodyCanvas';
 import { getReactionById, PiukeReactionCard } from './PiukeMascot';
 import { Button3D } from './ui/DuolingoPrimitives';
@@ -77,10 +96,17 @@ export interface ActiveSongItem {
   file?: File;
   youtubeVideoId?: string;
   youtubeThumbnail?: string;
+  cloudStems?: DualStemUrls;
   lyrics: LyricLine[];
   plainLyrics?: string;
+  lyricsSource?: LyricsSource;
   durationSec?: number;
   lrclibDurationSec?: number;
+  syncWarning?: boolean;
+  syncDiffSec?: number;
+  artworkUrl?: string;
+  requestedBy?: string;
+  partyItemId?: string;
 }
 
 interface KaraokeStageProps {
@@ -93,6 +119,8 @@ interface KaraokeStageProps {
   tvStatus: TvConnectionStatus;
   onOpenTvModal: () => void;
   customMedia: Partial<Record<CustomMediaSlot, string>>;
+  nextQueueSong?: QueuePreloadCandidate | null;
+  onPreloadedTrackMeta?: (key: string, meta: PreloadedTrackMeta) => void;
   onUpdateSongLyrics?: (
     songKey: string,
     lyrics: LyricLine[],
@@ -271,13 +299,17 @@ export function KaraokeStage({
   tvStatus,
   onOpenTvModal,
   customMedia,
+  nextQueueSong,
+  onPreloadedTrackMeta,
   onUpdateSongLyrics,
   onExit,
   onFinish,
 }: KaraokeStageProps) {
-  const isYoutube = song.sourceType === 'youtube' && Boolean(song.youtubeVideoId);
+  const hasCloudStems = Boolean(song.cloudStems?.instrumentalUrl);
+  const isYoutube =
+    song.sourceType === 'youtube' && Boolean(song.youtubeVideoId) && !hasCloudStems;
 
-  // Letra ao vivo no palco (pode ser gerada com Gemini ou editada sem reiniciar a música)
+  // Letra ao vivo no palco (pode ser gerada com IA ou editada sem reiniciar a música)
   const [stageLyrics, setStageLyrics] = useState<LyricLine[]>(song.lyrics);
   const [stagePlainLyrics, setStagePlainLyrics] = useState<string>(song.plainLyrics || '');
   const [aiGeneratingLyrics, setAiGeneratingLyrics] = useState(false);
@@ -286,11 +318,18 @@ export function KaraokeStage({
   const [lyricsDraftText, setLyricsDraftText] = useState('');
   const [customAiPrompt, setCustomAiPrompt] = useState('');
 
-  // Voz guia original (0% padrão = karaokê puro; pode subir até 100% em arquivos locais/demo)
+  // Voz guia original (0% padrão = karaokê puro; pode subir até 100% em nuvem/arquivos locais/demo)
   const [guideVocalVolume, setGuideVocalVolume] = useState(0);
+  // Modo Turbo Sem Voz (Cancelamento de Fase < 135 Hz) para streams diretos / arquivos locais
+  const [turboPhaseStrength, setTurboPhaseStrength] = useState(0);
+  // Modo Foco na Letra (minimiza vídeo YouTube e expande painel de 4 linhas)
+  const [focusMode, setFocusMode] = useState(false);
+  // Notas de Ouro (>= 85% de precisão sustentada por > 1.5s -> bônus 2x)
+  const [goldenNoteActive, setGoldenNoteActive] = useState(false);
+  const [goldenBonusPoints, setGoldenBonusPoints] = useState(0);
 
   const [stagePhase, setStagePhase] = useState<'preparing' | 'ready' | 'error'>(
-    isYoutube ? 'ready' : 'preparing'
+    isYoutube || hasCloudStems ? 'ready' : 'preparing'
   );
   const [prepError, setPrepError] = useState<string | null>(null);
   const [ytReady, setYtReady] = useState(false);
@@ -321,7 +360,9 @@ export function KaraokeStage({
 
   const initialMixerPrefs = useMemo(() => loadMixerPrefs(), []);
 
-  const [lyricOffsetSec, setLyricOffsetSec] = useState(0);
+  const [lyricOffsetSec, setLyricOffsetSec] = useState<number>(() =>
+    loadTrackLyricOffset(song.key)
+  );
   const [partyTvMode, setPartyTvMode] = useState<boolean>(initialMixerPrefs.partyTvMode);
   const [savedTvOffsetMs, setSavedTvOffsetMs] = useState<number>(initialMixerPrefs.tvOffsetMs);
   const [savedNormalOffsetMs, setSavedNormalOffsetMs] = useState<number>(
@@ -387,6 +428,14 @@ export function KaraokeStage({
   const lastSentLyricIdxRef = useRef(-1);
   const lastTvLyricPushRef = useRef(0);
   const finishedRef = useRef(false);
+
+  // Refs de Notas de Ouro (evita re-renders a 60fps; só dispara setState quando status/pontos mudam)
+  const goldenStreakMsRef = useRef(0);
+  const goldenMissMsRef = useRef(0);
+  const goldenBonusPointsRef = useRef(0);
+  const goldenActiveRef = useRef(false);
+  const goldenLastIntRef = useRef(0);
+  const lastRafPerfRef = useRef(0);
 
   const firstStageLyricText = stageLyrics[0]?.text ?? '';
   const firstStageLyricTimeSec = stageLyrics[0]?.timeSec ?? null;
@@ -460,14 +509,32 @@ export function KaraokeStage({
     song.youtubeVideoId,
   ]);
 
-  // Atualiza letra local do palco somente ao trocar de faixa (não reinicia o áudio ao editar letra)
+  // Atualiza letra local do palco e restaura offset salvo ao trocar de faixa (não reinicia o áudio ao editar letra)
   useEffect(() => {
     setStageLyrics(song.lyrics);
     setStagePlainLyrics(song.plainLyrics || '');
     setAiLyricsError(null);
     setGuideVocalVolume(0);
+    setTurboPhaseStrength(0);
+    setFocusMode(false);
+    setLyricOffsetSec(loadTrackLyricOffset(song.key));
+    goldenStreakMsRef.current = 0;
+    goldenMissMsRef.current = 0;
+    goldenBonusPointsRef.current = 0;
+    goldenActiveRef.current = false;
+    goldenLastIntRef.current = 0;
+    setGoldenNoteActive(false);
+    setGoldenBonusPoints(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [song.key]);
+
+  // Pré-carregamento silencioso em memória (capa iTunes + letra multi-fonte) da próxima faixa da fila
+  useQueuePreloader({
+    nextSong: nextQueueSong ?? null,
+    progressRatio01: durationSec > 0 ? currentTime / durationSec : 0,
+    isPlaying,
+    onPreloaded: onPreloadedTrackMeta,
+  });
 
   const lyricTimesSec = useMemo(
     () => stageLyrics.map((l) => l.timeSec),
@@ -697,32 +764,57 @@ export function KaraokeStage({
     }
   }, [initMicrophone, voiceMonitorEnabled]);
 
-  const handleOneTapCalibrate = useCallback(async () => {
-    if (!song.youtubeVideoId) return;
-    const nowSec = smoothClockRef.current.getTimeSec();
-    const updated = await calibrateWithOneTap({
-      videoId: song.youtubeVideoId,
-      trackSignature: `${song.artist} - ${song.title}`.trim(),
-      currentVideoTimeSec: nowSec,
-      lyrics: stageLyrics,
-      hasBurnedLyrics: false,
-      token: authToken,
-    });
-    setSyncState(updated);
-    setLyricOffsetSec(0);
-    setSyncNotice('Sincronia calibrada e salva para as próximas vezes!');
-    window.setTimeout(() => setSyncNotice(null), 3200);
-  }, [authToken, song.artist, song.title, song.youtubeVideoId, stageLyrics]);
+  const handleAdjustManualOffset = useCallback(
+    (deltaSec: number) => {
+      setLyricOffsetSec((prev) => {
+        const next = Math.max(-60, Math.min(120, Math.round((prev + deltaSec) * 10) / 10));
+        saveTrackLyricOffset(song.key, next);
+        return next;
+      });
+    },
+    [song.key]
+  );
 
-  const handlePreferNativeVideoLyrics = useCallback(() => {
+  const handleOneTapCalibrate = useCallback(async () => {
+    const nowSec = smoothClockRef.current.getTimeSec();
+    if (song.youtubeVideoId && isYoutube) {
+      const updated = await calibrateWithOneTap({
+        videoId: song.youtubeVideoId,
+        trackSignature: `${song.artist} - ${song.title}`.trim(),
+        currentVideoTimeSec: nowSec,
+        lyrics: stageLyrics,
+        hasBurnedLyrics: false,
+        token: authToken,
+      });
+      setSyncState(updated);
+      setLyricOffsetSec(0);
+      saveTrackLyricOffset(song.key, 0);
+      setSyncNotice('Sincronia calibrada e salva para as próximas vezes!');
+      window.setTimeout(() => setSyncNotice(null), 3200);
+      return;
+    }
+
+    const firstTime = stageLyrics[0]?.timeSec;
+    if (typeof firstTime === 'number') {
+      const computedOffset = Number((firstTime - nowSec).toFixed(2));
+      setLyricOffsetSec(computedOffset);
+      saveTrackLyricOffset(song.key, computedOffset);
+      setSyncNotice('Entrada sincronizada com 1 toque e salva!');
+      window.setTimeout(() => setSyncNotice(null), 3200);
+    }
+  }, [authToken, isYoutube, song.artist, song.key, song.title, song.youtubeVideoId, stageLyrics]);
+
+  const handlePreferNativeVideoLyrics = useCallback((hide = true) => {
     // Oculta apenas nesta faixa quando o cantor escolher; nunca grava ocultação permanente no servidor
     setSyncState((prev) => ({
       ...prev,
-      preferVideoNativeLyrics: true,
+      preferVideoNativeLyrics: hide,
       needsOneTapPrompt: false,
     }));
-    setSyncNotice('Letra ocultada nesta música. Toque em "Mostrar letra do PiuKê" para voltar.');
-    window.setTimeout(() => setSyncNotice(null), 3000);
+    if (hide) {
+      setSyncNotice('Letra ocultada nesta música. Toque em "Mostrar letra do PiuKê" para voltar.');
+      window.setTimeout(() => setSyncNotice(null), 3000);
+    }
   }, []);
 
   const openLyricsEditorModal = useCallback(() => {
@@ -757,6 +849,7 @@ export function KaraokeStage({
     setStageLyrics(parsed);
     setStagePlainLyrics(updatedPlain);
     setLyricOffsetSec(0);
+    saveTrackLyricOffset(song.key, 0);
     setSyncState((prev) => ({ ...prev, preferVideoNativeLyrics: false }));
     onUpdateSongLyrics?.(song.key, parsed, updatedPlain);
     setShowLyricsModal(false);
@@ -768,6 +861,15 @@ export function KaraokeStage({
   const handleGenerateLyricsWithAI = useCallback(
     async (options?: { draftText?: string; promptText?: string }) => {
       if (aiGeneratingLyrics) return;
+
+      const resolvedDurationCheck = Math.round(durationRef.current || song.durationSec || 180);
+      if (resolvedDurationCheck > MAX_DURATION_SECONDS) {
+        setAiLyricsError(
+          `Limite máximo de ${MAX_DURATION_SECONDS / 60} minutos (${MAX_DURATION_SECONDS}s) para processamento de IA. Para músicas mais longas, cante pelo vídeo ou cole a letra manualmente.`
+        );
+        return;
+      }
+
       setAiGeneratingLyrics(true);
       setAiLyricsError(null);
 
@@ -781,10 +883,10 @@ export function KaraokeStage({
 
         let audioBase64: string | undefined;
         let mimeType: string | undefined;
-        let resolvedDuration = Math.round(durationRef.current || song.durationSec || 180);
+        let resolvedDuration = resolvedDurationCheck;
 
-        // Para arquivo local (MP3/WAV/M4A/OGG), envia WAV mono 8 kHz leve para o Gemini transcrever no tempo real
-        if (!isYoutube && !promptRaw && (decodedAudioRef.current || song.file)) {
+        // Para arquivo local (MP3/WAV/M4A/OGG), envia WAV mono 8 kHz leve para transcrição no tempo real
+        if (!isYoutube && !hasCloudStems && !promptRaw && (decodedAudioRef.current || song.file)) {
           try {
             const source = decodedAudioRef.current || song.file!;
             const encoded = await encodeAudioToMono8kWavBase64(source, 240);
@@ -793,6 +895,37 @@ export function KaraokeStage({
             resolvedDuration = Math.round(encoded.durationSec || resolvedDuration);
           } catch {
             // Se falhar a compactação de áudio, segue em modo texto/metadados
+          }
+        }
+
+        // Camada 3 PiuKê 2.0: tenta Groq Whisper Large v3 Turbo (sync palavra por palavra) para áudio <= 420s
+        const cloudAudioUrl = song.cloudStems?.vocalsUrl || song.cloudStems?.instrumentalUrl;
+        if (!promptRaw && !cleanedPlainFromDraft && (cloudAudioUrl || audioBase64)) {
+          try {
+            const whisperRes = await transcribeLyricsWithGroq({
+              authToken,
+              audioUrl: cloudAudioUrl,
+              audioBase64,
+              mimeType,
+              durationSec: resolvedDuration,
+            });
+            if (whisperRes.lines.length > 0) {
+              setStageLyrics(whisperRes.lines);
+              setStagePlainLyrics(whisperRes.plainText);
+              setLyricsDraftText(formatLyricsToLRC(whisperRes.lines));
+              setLyricOffsetSec(0);
+              saveTrackLyricOffset(song.key, 0);
+              setSyncState((prev) => ({ ...prev, preferVideoNativeLyrics: false }));
+              onUpdateSongLyrics?.(song.key, whisperRes.lines, whisperRes.plainText);
+              setShowLyricsModal(false);
+              setSyncNotice(
+                `Letra sincronizada palavra por palavra com Groq Whisper (${whisperRes.lines.length} versos)!`
+              );
+              window.setTimeout(() => setSyncNotice(null), 3600);
+              return;
+            }
+          } catch {
+            // Fallback automático para Gemini caso GROQ_API_KEY não esteja configurado
           }
         }
 
@@ -814,6 +947,7 @@ export function KaraokeStage({
         setStageLyrics(parsed);
         setLyricsDraftText(res.lrc);
         setLyricOffsetSec(0);
+        saveTrackLyricOffset(song.key, 0);
         setSyncState((prev) => ({ ...prev, preferVideoNativeLyrics: false }));
         onUpdateSongLyrics?.(
           song.key,
@@ -834,9 +968,11 @@ export function KaraokeStage({
     [
       aiGeneratingLyrics,
       authToken,
+      hasCloudStems,
       isYoutube,
       onUpdateSongLyrics,
       song.artist,
+      song.cloudStems,
       song.durationSec,
       song.file,
       song.key,
@@ -847,7 +983,7 @@ export function KaraokeStage({
 
   const scheduleReadyChunks = useCallback(() => {
     const ctx = audioCtxRef.current;
-    if (!ctx || !isPlayingRef.current || isYoutube) return;
+    if (!ctx || !isPlayingRef.current || isYoutube || hasCloudStems) return;
 
     const baseOffset = playbackOffsetRef.current;
     const baseCtxTime = ctxStartTimeRef.current;
@@ -886,10 +1022,40 @@ export function KaraokeStage({
         activeSourcesRef.current.push(vocalSrc);
       }
     }
-  }, [isYoutube]);
+  }, [hasCloudStems, isYoutube]);
+
+  const completePerformanceRef = useRef<() => void>(() => {});
+
+  // Módulo 4A: Player Dual-Stem em Streaming (Cloudflare R2 / nuvem) com Slider de Voz Guia e deriva < 40ms
+  const dualStemPlayer = useDualStemPlayer({
+    stems: song.cloudStems ?? null,
+    musicVolume,
+    guideVocalVolume,
+    turboPhaseStrength,
+    onEnded: () => completePerformanceRef.current(),
+    onDurationResolved: (dur) => {
+      if (Number.isFinite(dur) && dur > 0) {
+        setDurationSec(dur);
+        durationRef.current = dur;
+      }
+    },
+  });
 
   const startOrResumePlayback = useCallback(async () => {
     await initMicrophone();
+
+    if (hasCloudStems) {
+      await dualStemPlayer.play();
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      smoothClockRef.current.sync(dualStemPlayer.getCurrentTimeSec(), true);
+      tvBridge.send('STATE', {
+        status: 'playing',
+        title: song.title,
+        artist: song.artist,
+      });
+      return;
+    }
 
     if (isYoutube) {
       try {
@@ -924,9 +1090,32 @@ export function KaraokeStage({
       title: song.title,
       artist: song.artist,
     });
-  }, [initMicrophone, isYoutube, scheduleReadyChunks, song.artist, song.title, stopScheduledAudio, tvBridge]);
+  }, [
+    dualStemPlayer,
+    hasCloudStems,
+    initMicrophone,
+    isYoutube,
+    scheduleReadyChunks,
+    song.artist,
+    song.title,
+    stopScheduledAudio,
+    tvBridge,
+  ]);
 
   const pausePlayback = useCallback(() => {
+    if (hasCloudStems) {
+      dualStemPlayer.pause();
+      const t = dualStemPlayer.getCurrentTimeSec();
+      currentTimeRef.current = t;
+      setCurrentTime(t);
+      setSmoothClockSec(t);
+      smoothClockRef.current.sync(t, false);
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      tvBridge.send('STATE', { status: 'paused', timeSec: t });
+      return;
+    }
+
     if (isYoutube) {
       try {
         ytPlayerRef.current?.pauseVideo();
@@ -952,7 +1141,7 @@ export function KaraokeStage({
     setIsPlaying(false);
     stopScheduledAudio();
     tvBridge.send('STATE', { status: 'paused', timeSec: playbackOffsetRef.current });
-  }, [isYoutube, stopScheduledAudio, tvBridge]);
+  }, [dualStemPlayer, hasCloudStems, isYoutube, stopScheduledAudio, tvBridge]);
 
   const seekToTime = useCallback(
     (targetSec: number) => {
@@ -961,6 +1150,15 @@ export function KaraokeStage({
       finishedRef.current = false;
       lastSentLyricIdxRef.current = -1;
       lastSampleTimeRef.current = -1;
+
+      if (hasCloudStems) {
+        dualStemPlayer.seek(clamped);
+        currentTimeRef.current = clamped;
+        setCurrentTime(clamped);
+        setSmoothClockSec(clamped);
+        smoothClockRef.current.sync(clamped, isPlayingRef.current);
+        return;
+      }
 
       if (isYoutube) {
         try {
@@ -988,7 +1186,7 @@ export function KaraokeStage({
         scheduleReadyChunks();
       }
     },
-    [isYoutube, scheduleReadyChunks, stopScheduledAudio]
+    [dualStemPlayer, hasCloudStems, isYoutube, scheduleReadyChunks, stopScheduledAudio]
   );
 
   // Mantém a tela sempre acesa enquanto o palco estiver aberto (Screen Wake Lock + reaquisição ao voltar para a aba)
@@ -1035,7 +1233,7 @@ export function KaraokeStage({
   }, []);
 
   const handleReplay = useCallback(async () => {
-    if (!isYoutube) {
+    if (!isYoutube && !hasCloudStems) {
       stopScheduledAudio();
     }
     finishedRef.current = false;
@@ -1044,12 +1242,29 @@ export function KaraokeStage({
     lastSampleTimeRef.current = -1;
     lastSentLyricIdxRef.current = -1;
     singerSamplesRef.current = [];
+    goldenStreakMsRef.current = 0;
+    goldenMissMsRef.current = 0;
+    goldenBonusPointsRef.current = 0;
+    goldenActiveRef.current = false;
+    goldenLastIntRef.current = 0;
+    setGoldenNoteActive(false);
+    setGoldenBonusPoints(0);
     smoothClockRef.current.reset(0);
     setCurrentTime(0);
     setSmoothClockSec(0);
     setLiveScore({ total: 0, pitchAccuracy: 0, rhythmPresence: 0, stability: 0 });
     setReplayedNotice(true);
     window.setTimeout(() => setReplayedNotice(false), 2200);
+
+    if (hasCloudStems) {
+      dualStemPlayer.seek(0);
+      await dualStemPlayer.play();
+      await initMicrophone();
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      smoothClockRef.current.sync(0, true);
+      return;
+    }
 
     if (isYoutube) {
       try {
@@ -1066,7 +1281,7 @@ export function KaraokeStage({
     }
 
     await startOrResumePlayback();
-  }, [initMicrophone, isYoutube, startOrResumePlayback, stopScheduledAudio]);
+  }, [dualStemPlayer, hasCloudStems, initMicrophone, isYoutube, startOrResumePlayback, stopScheduledAudio]);
 
   const completePerformance = useCallback(() => {
     if (finishedRef.current) return;
@@ -1075,7 +1290,9 @@ export function KaraokeStage({
     setIsPlaying(false);
     smoothClockRef.current.sync(currentTimeRef.current, false);
 
-    if (isYoutube) {
+    if (hasCloudStems) {
+      dualStemPlayer.pause();
+    } else if (isYoutube) {
       try {
         ytPlayerRef.current?.pauseVideo();
       } catch {
@@ -1086,28 +1303,37 @@ export function KaraokeStage({
     }
     stopMicrophone();
 
-    const finalScore = isYoutube
-      ? computeYoutubeMicScore(
-          singerSamplesRef.current,
-          lyricTimesRef.current,
-          difficultyRef.current,
-          Math.max(currentTimeRef.current, 10)
-        )
-      : computeKaraokeScore(
-          referenceTrackRef.current,
-          singerSamplesRef.current,
-          difficultyRef.current,
-          micOffsetMsRef.current
-        );
+    const baseScore =
+      isYoutube || hasCloudStems
+        ? computeYoutubeMicScore(
+            singerSamplesRef.current,
+            lyricTimesRef.current,
+            difficultyRef.current,
+            Math.max(currentTimeRef.current, 10)
+          )
+        : computeKaraokeScore(
+            referenceTrackRef.current,
+            singerSamplesRef.current,
+            difficultyRef.current,
+            micOffsetMsRef.current
+          );
+
+    const goldenBonus = Math.round(goldenBonusPointsRef.current);
+    const finalScore: ScoreBreakdown = {
+      ...baseScore,
+      total: Math.min(100, baseScore.total + goldenBonus),
+    };
 
     tvBridge.send('SCORE_FINAL', {
       title: song.title,
       ...finalScore,
     });
     onFinish(finalScore);
-  }, [isYoutube, onFinish, song.title, stopMicrophone, stopScheduledAudio, tvBridge]);
+  }, [dualStemPlayer, hasCloudStems, isYoutube, onFinish, song.title, stopMicrophone, stopScheduledAudio, tvBridge]);
 
-  // Preparação: YouTube Player oficial OU áudio local/demo em fatias de 15s
+  completePerformanceRef.current = completePerformance;
+
+  // Preparação: Dual-Stem Cloud OU YouTube Player oficial OU áudio local/demo em fatias de 15s
   useEffect(() => {
     const abortController = new AbortController();
     finishedRef.current = false;
@@ -1146,6 +1372,23 @@ export function KaraokeStage({
     guideGain.gain.value = guideVocalVolumeRef.current;
     guideGain.connect(ctx.destination);
     guideVocalGainRef.current = guideGain;
+
+    // --- MODO DUAL-STEM EM NUVEM (R2 Streaming · 0 MB no aparelho) ---
+    if (hasCloudStems) {
+      setStagePhase('ready');
+      initMicrophone();
+      return () => {
+        abortController.abort();
+        isPlayingRef.current = false;
+        stopMicrophone();
+        musicGainRef.current?.disconnect();
+        musicGainRef.current = null;
+        guideVocalGainRef.current?.disconnect();
+        guideVocalGainRef.current = null;
+        ctx.close().catch(() => {});
+        audioCtxRef.current = null;
+      };
+    }
 
     // --- MODO YOUTUBE ---
     if (isYoutube && song.youtubeVideoId) {
@@ -1385,15 +1628,23 @@ export function KaraokeStage({
     tvBridge,
   ]);
 
-  // Loop a 60 FPS: SmoothMediaClock + Noise Gate (Ramo B) + YIN Seco (Ramo A) + Placar
+  // Loop a 60 FPS: SmoothMediaClock + Noise Gate (Ramo B) + YIN Seco (Ramo A) + Notas de Ouro + Placar
   useEffect(() => {
     let rafId: number | null = null;
+    lastRafPerfRef.current = performance.now();
 
     const tick = (perfNow: number) => {
       const ctx = audioCtxRef.current;
+      const dtMs = Math.min(80, Math.max(0, perfNow - lastRafPerfRef.current));
+      lastRafPerfRef.current = perfNow;
 
       let reportedNow = currentTimeRef.current;
-      if (isYoutube) {
+      if (hasCloudStems) {
+        const t = dualStemPlayer.getCurrentTimeSec();
+        if (Number.isFinite(t) && t >= 0) {
+          reportedNow = t;
+        }
+      } else if (isYoutube) {
         if (ytPlayerRef.current && typeof ytPlayerRef.current.getCurrentTime === 'function') {
           try {
             const t = ytPlayerRef.current.getCurrentTime();
@@ -1411,7 +1662,7 @@ export function KaraokeStage({
       smoothClockRef.current.sync(reportedNow, isPlayingRef.current);
       const interpolatedNow = smoothClockRef.current.getTimeSec();
 
-      // Ramo A (SECO p/ YIN) + atualização em tempo real do Noise Gate no Ramo B
+      // Ramo A (SECO p/ YIN) + atualização em tempo real do Noise Gate no Ramo B + Notas de Ouro
       if (vocalChainRef.current && micTimeBufRef.current && ctx) {
         const rms = vocalChainRef.current.updateGateAndGetRms(micTimeBufRef.current);
         setMicLevelPct(Math.min(100, Math.round(rms * 420)));
@@ -1430,6 +1681,58 @@ export function KaraokeStage({
               rms,
             });
           }
+
+          // Notas de Ouro: >= 85% de precisão vocal sustentada por > 1.5s -> aura dourada + bônus 2x
+          let frameAccurate = false;
+          if (midi !== null && rms > 0.014) {
+            const diff = difficultyRef.current;
+            if (!isYoutube && !hasCloudStems && referenceTrackRef.current.length > 0) {
+              const targetT = interpolatedNow - micOffsetMsRef.current / 1000;
+              const refFrames = referenceTrackRef.current;
+              let bestDist = Infinity;
+              for (let i = refFrames.length - 1; i >= 0; i--) {
+                const f = refFrames[i];
+                if (f.timeSec < targetT - 0.18) break;
+                if (Math.abs(f.timeSec - targetT) <= 0.16 && f.midiNote !== null) {
+                  bestDist = Math.min(bestDist, Math.abs(midi - f.midiNote));
+                }
+              }
+              const maxAllowedSemitones = diff === 'hard' ? 0.55 : diff === 'medium' ? 0.85 : 1.25;
+              frameAccurate = bestDist <= maxAllowedSemitones;
+            } else {
+              const nearestDist = Math.abs(midi - Math.round(midi));
+              const maxAllowed = diff === 'hard' ? 0.24 : diff === 'medium' ? 0.34 : 0.42;
+              frameAccurate = nearestDist <= maxAllowed;
+            }
+          }
+
+          if (frameAccurate) {
+            goldenMissMsRef.current = 0;
+            goldenStreakMsRef.current += dtMs;
+          } else {
+            goldenMissMsRef.current += dtMs;
+            if (goldenMissMsRef.current > 280) {
+              goldenStreakMsRef.current = 0;
+            }
+          }
+
+          const isGoldenNow = goldenStreakMsRef.current >= 1500;
+          if (isGoldenNow) {
+            goldenBonusPointsRef.current = Math.min(
+              12,
+              goldenBonusPointsRef.current + (dtMs / 1000) * 1.5
+            );
+          }
+
+          if (isGoldenNow !== goldenActiveRef.current) {
+            goldenActiveRef.current = isGoldenNow;
+            setGoldenNoteActive(isGoldenNow);
+          }
+          const roundedBonus = Math.round(goldenBonusPointsRef.current);
+          if (roundedBonus !== goldenLastIntRef.current) {
+            goldenLastIntRef.current = roundedBonus;
+            setGoldenBonusPoints(roundedBonus);
+          }
         }
       }
 
@@ -1441,25 +1744,30 @@ export function KaraokeStage({
         // Atualiza placar ao vivo a cada ~320ms
         if (perfNow - lastScoreUpdateRef.current > 320) {
           lastScoreUpdateRef.current = perfNow;
-          const breakdown = isYoutube
-            ? computeYoutubeMicScore(
-                singerSamplesRef.current,
-                lyricTimesRef.current,
-                difficultyRef.current,
-                interpolatedNow
-              )
-            : computeKaraokeScore(
-                referenceTrackRef.current,
-                singerSamplesRef.current,
-                difficultyRef.current,
-                micOffsetMsRef.current,
-                interpolatedNow
-              );
+          const baseBreakdown =
+            isYoutube || hasCloudStems
+              ? computeYoutubeMicScore(
+                  singerSamplesRef.current,
+                  lyricTimesRef.current,
+                  difficultyRef.current,
+                  interpolatedNow
+                )
+              : computeKaraokeScore(
+                  referenceTrackRef.current,
+                  singerSamplesRef.current,
+                  difficultyRef.current,
+                  micOffsetMsRef.current,
+                  interpolatedNow
+                );
+          const breakdown: ScoreBreakdown = {
+            ...baseBreakdown,
+            total: Math.min(100, baseBreakdown.total + Math.round(goldenBonusPointsRef.current)),
+          };
           setLiveScore(breakdown);
           tvBridge.send('SCORE_LIVE', { ...breakdown, timeSec: interpolatedNow });
         }
 
-        if (!isYoutube && interpolatedNow >= durationRef.current - 0.08) {
+        if (!isYoutube && !hasCloudStems && interpolatedNow >= durationRef.current - 0.08) {
           completePerformance();
           return;
         }
@@ -1472,7 +1780,7 @@ export function KaraokeStage({
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [completePerformance, isYoutube, tvBridge]);
+  }, [completePerformance, dualStemPlayer, hasCloudStems, isYoutube, tvBridge]);
 
   // Cálculo determinístico do preenchimento dourado + 3 pontinhos via SmoothMediaClock + LRC real
   const lyricClockSec = smoothClockSec - syncState.offsetSec + lyricOffsetSec;
@@ -1547,34 +1855,43 @@ export function KaraokeStage({
     );
   }
 
-  const fillPct = Number((visualCue.fillProgress01 * 100).toFixed(1));
-  const showOneTapBanner =
-    isYoutube &&
-    !aiSyncing &&
-    stageLyrics.length > 0 &&
-    syncState.needsOneTapPrompt &&
-    !syncState.preferVideoNativeLyrics;
+  const durationSyncCheck = useMemo(
+    () => evaluateSyncDurationWarning(durationSec, song.lrclibDurationSec),
+    [durationSec, song.lrclibDurationSec]
+  );
+  const effectiveSyncWarning = Boolean(song.syncWarning || durationSyncCheck.syncWarning);
+  const effectiveSyncDiffSec =
+    durationSyncCheck.syncDiffSec > 0 ? durationSyncCheck.syncDiffSec : song.syncDiffSec || 0;
+
+  const phaseSupport = useMemo(
+    () => isPhaseRemovalSupported(hasCloudStems ? 'cloud' : song.sourceType),
+    [hasCloudStems, song.sourceType]
+  );
+
+  const getRealtimeClockSec = useCallback(() => smoothClockRef.current.getTimeSec(), []);
 
   const hasWarmupPeriod = currentTime < 4 && liveScore.total === 0;
   const liveReaction = hasWarmupPeriod
     ? getReactionById('rindo')
     : getReactionForScore(liveScore.total);
 
-  const liveMascotHint = hasWarmupPeriod
-    ? isPlaying
-      ? 'Solta a voz no mic!'
-      : 'Toque em Cantar!'
-    : liveScore.total >= 98
-      ? 'Nota máxima! Ovacionado!'
-      : liveScore.total >= 91
-        ? 'Mandou muito bem!'
-        : liveScore.total >= 85
-          ? 'Segurando o tom!'
-          : liveScore.total >= 75
-            ? 'Boa! Foca no ritmo!'
-            : liveScore.total >= 65
-              ? 'Quase lá, solta o gogó!'
-              : 'Respira e sobe a nota!';
+  const liveMascotHint = goldenNoteActive
+    ? '★ NOTA DE OURO! Bônus 2x ativo!'
+    : hasWarmupPeriod
+      ? isPlaying
+        ? 'Solta a voz no mic!'
+        : 'Toque em Cantar!'
+      : liveScore.total >= 98
+        ? 'Nota máxima! Ovacionado!'
+        : liveScore.total >= 91
+          ? 'Mandou muito bem!'
+          : liveScore.total >= 85
+            ? 'Segurando o tom!'
+            : liveScore.total >= 75
+              ? 'Boa! Foca no ritmo!'
+              : liveScore.total >= 65
+                ? 'Quase lá, solta o gogó!'
+                : 'Respira e sobe a nota!';
 
   return (
     <div className="min-h-screen-safe bg-[#F4F7FA] text-[#0F172A] flex flex-col pt-safe">
@@ -1593,7 +1910,10 @@ export function KaraokeStage({
           {/* Thick Gamified Clickable Progress Bar + -10s / +10s + Song Title */}
           <div className="flex-1 min-w-0 space-y-1">
             <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
-              <span className="text-[#0F172A] truncate">{song.title}</span>
+              <span className="text-[#0F172A] truncate">
+                {song.title}
+                {song.requestedBy ? ` · Pedido de ${song.requestedBy}` : ''}
+              </span>
               <span className="font-mono text-[#64748B] tabular-nums shrink-0">
                 {formatClock(currentTime)}/{formatClock(durationSec)}
               </span>
@@ -1643,9 +1963,15 @@ export function KaraokeStage({
           </div>
 
           {/* Live Score Pill */}
-          <div className="px-2.5 py-1 rounded-2xl bg-[#0F172A] border-b-2 border-black text-center shrink-0">
-            <div className="text-[8px] font-extrabold uppercase tracking-wider text-[#94A3B8] leading-none">
-              {isYoutube ? 'Palco' : 'YIN'}
+          <div
+            className={`px-2.5 py-1 rounded-2xl border-b-2 text-center shrink-0 transition-colors ${
+              goldenNoteActive
+                ? 'bg-[#D97706] border-[#92400E] shadow-[0_0_12px_rgba(255,215,0,0.65)]'
+                : 'bg-[#0F172A] border-black'
+            }`}
+          >
+            <div className="text-[8px] font-extrabold uppercase tracking-wider text-[#E2E8F0] leading-none">
+              {goldenNoteActive ? '★ 2X' : isYoutube ? 'Palco' : 'YIN'}
             </div>
             <div className="font-mono text-base font-extrabold text-[#FFE600] tabular-nums leading-tight">
               {liveScore.total}
@@ -1668,10 +1994,16 @@ export function KaraokeStage({
         </div>
       </header>
 
-      {/* Main Adaptive Gamified Stage (1-col portrait, 2-pane landscape & tablet) */}
+      {/* Main Adaptive Gamified Stage (1-col portrait, 2-pane landscape & tablet, full-width in Focus Mode) */}
       <main className="flex-1 w-full max-w-md landscape:max-w-5xl md:max-w-5xl lg:max-w-6xl mx-auto px-3.5 px-safe py-2.5 sm:py-3.5 grid grid-cols-1 landscape:grid-cols-12 md:grid-cols-12 gap-2.5 sm:gap-4 items-stretch pb-safe">
         {/* Left Pane: Difficulty + Video/MelodyCanvas + Live Mascot */}
-        <div className="landscape:col-span-5 md:col-span-5 flex flex-col justify-between gap-2 sm:gap-2.5">
+        <div
+          className={
+            focusMode && isYoutube
+              ? 'landscape:col-span-12 md:col-span-12 flex flex-col gap-2'
+              : 'landscape:col-span-5 md:col-span-5 flex flex-col justify-between gap-2 sm:gap-2.5'
+          }
+        >
           {/* Compact Difficulty + Modo TV / Festa */}
           <div className="flex items-center justify-between gap-2">
             <div
@@ -1706,19 +2038,27 @@ export function KaraokeStage({
               </button>
             ) : (
               <span className="text-[11px] font-bold text-[#64748B] truncate">
-                {!isYoutube &&
-                sepProgress &&
-                sepProgress.chunksProcessed < sepProgress.totalChunks
-                  ? `Fatia ${sepProgress.chunksProcessed}/${sepProgress.totalChunks}`
-                  : planSummaryText}
+                {hasCloudStems
+                  ? 'Streaming R2 · 0 MB'
+                  : !isYoutube &&
+                      sepProgress &&
+                      sepProgress.chunksProcessed < sepProgress.totalChunks
+                    ? `Fatia ${sepProgress.chunksProcessed}/${sepProgress.totalChunks}`
+                    : planSummaryText}
               </span>
             )}
           </div>
 
           {/* Video Player (YouTube) + Melody Canvas */}
-          <div className="space-y-2">
+          <div className={focusMode && isYoutube ? 'flex items-center gap-2.5' : 'space-y-2'}>
             {isYoutube && (
-              <div className="relative w-full aspect-video max-h-[26vh] landscape:max-h-[34vh] md:max-h-[34vh] rounded-3xl overflow-hidden bg-black border-2 border-[#0F172A] border-b-4 shadow-sm">
+              <div
+                className={
+                  focusMode
+                    ? 'relative w-24 h-14 rounded-2xl overflow-hidden bg-black border-2 border-[#0F172A] shrink-0 shadow-sm'
+                    : 'relative w-full aspect-video max-h-[26vh] landscape:max-h-[34vh] md:max-h-[34vh] rounded-3xl overflow-hidden bg-black border-2 border-[#0F172A] border-b-4 shadow-sm'
+                }
+              >
                 {ytEmbedError ? (
                   <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center space-y-2.5 bg-[#0F172A]">
                     <AlertCircle className="w-7 h-7 text-[#FF4B4B]" />
@@ -1733,9 +2073,11 @@ export function KaraokeStage({
                     {!ytReady && (
                       <div className="absolute inset-0 bg-[#0F172A]/90 flex flex-col items-center justify-center gap-2 pointer-events-none">
                         <div className="w-7 h-7 rounded-full border-2 border-[#00D4FF] border-t-transparent animate-spin" />
-                        <span className="text-xs font-bold text-slate-200">
-                          Carregando vídeo oficial do YouTube...
-                        </span>
+                        {!focusMode && (
+                          <span className="text-xs font-bold text-slate-200">
+                            Carregando vídeo oficial do YouTube...
+                          </span>
+                        )}
                       </div>
                     )}
                   </>
@@ -1743,40 +2085,52 @@ export function KaraokeStage({
               </div>
             )}
 
-            <MelodyCanvas
-              referenceTrack={referenceTrack}
-              singerSamplesRef={singerSamplesRef}
-              currentTimeRef={currentTimeRef}
-              currentSingerMidi={currentSingerMidi}
-              difficulty={difficulty}
-              offsetMs={micOffsetMs}
-              isPlaying={isPlaying}
-              mode={isYoutube ? 'youtube' : 'reference'}
-              compact={isYoutube}
-            />
+            <div className="flex-1 min-w-0">
+              <MelodyCanvas
+                referenceTrack={referenceTrack}
+                singerSamplesRef={singerSamplesRef}
+                currentTimeRef={currentTimeRef}
+                currentSingerMidi={currentSingerMidi}
+                difficulty={difficulty}
+                offsetMs={micOffsetMs}
+                isPlaying={isPlaying}
+                mode={isYoutube || hasCloudStems ? 'youtube' : 'reference'}
+                compact={isYoutube || focusMode}
+                goldenNoteActive={goldenNoteActive}
+                goldenBonusPoints={goldenBonusPoints}
+              />
+            </div>
           </div>
 
-          {/* Live Corner Mascot Interaction Strip */}
-          <div className="flex items-center gap-2.5 bg-white rounded-2xl border-2 border-[#E2E8F0] px-3 py-2">
-            <div className="shrink-0">
-              <PiukeReactionCard reaction={liveReaction} customMedia={customMedia} size="sm" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#007799]">
-                  PiuKê ao vivo
-                </span>
-                <span className="font-mono text-[10px] font-bold text-[#64748B] tabular-nums">
-                  {isYoutube ? 'Ritmo' : 'YIN'}: {liveScore.total} pts
-                </span>
+          {/* Live Corner Mascot Interaction Strip (oculto no Modo Foco para liberar espaço para a letra) */}
+          {!(focusMode && isYoutube) && (
+            <div className="flex items-center gap-2.5 bg-white rounded-2xl border-2 border-[#E2E8F0] px-3 py-2">
+              <div className="shrink-0">
+                <PiukeReactionCard reaction={liveReaction} customMedia={customMedia} size="sm" />
               </div>
-              <p className="text-xs font-extrabold text-[#0F172A] truncate">{liveMascotHint}</p>
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#007799]">
+                    PiuKê ao vivo
+                  </span>
+                  <span className="font-mono text-[10px] font-bold text-[#64748B] tabular-nums">
+                    {isYoutube || hasCloudStems ? 'Ritmo' : 'YIN'}: {liveScore.total} pts
+                  </span>
+                </div>
+                <p className="text-xs font-extrabold text-[#0F172A] truncate">{liveMascotHint}</p>
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
-        {/* Right Pane: Mic Guard + Calibration + Lyrics Card + Thumb-Zone Controls */}
-        <div className="landscape:col-span-7 md:col-span-7 flex flex-col justify-between gap-2 sm:gap-2.5">
+        {/* Right Pane: Mic Guard + 60fps 4-Line Lyrics Player + Thumb-Zone Controls */}
+        <div
+          className={
+            focusMode && isYoutube
+              ? 'landscape:col-span-12 md:col-span-12 flex flex-col justify-between gap-2 sm:gap-2.5'
+              : 'landscape:col-span-7 md:col-span-7 flex flex-col justify-between gap-2 sm:gap-2.5'
+          }
+        >
           {/* Mic Permission Guard */}
           {micState === 'denied' && (
             <div className="rounded-2xl bg-[#FEF2F2] border-2 border-[#FECACA] px-3.5 py-2.5 flex items-center justify-between gap-3">
@@ -1797,264 +2151,36 @@ export function KaraokeStage({
             </div>
           )}
 
-        {/* Indicador discreto enquanto a IA analisa a entrada de um vídeo inédito do YouTube */}
-        {aiSyncing && (
-          <div className="rounded-2xl bg-[#FFFBEB] border-2 border-[#FDE68A] px-3 py-2 text-xs text-[#92400E] font-extrabold flex items-center justify-center gap-2">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D97706] shrink-0" />
-            <span>IA sincronizando entrada da música...</span>
-          </div>
-        )}
-
-        {/* Banner compacto de calibração de 1 toque (ajuste fino opcional) */}
-        {showOneTapBanner && (
-          <div className="rounded-2xl bg-[#FFFBEB] border-2 border-[#FDE68A] px-3.5 py-2.5 space-y-2">
-            <p className="text-xs font-bold text-[#92400E]">
-              Vídeo com introdução diferente? Ajuste com 1 toque quando a voz começar:
-            </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button3D
-                type="button"
-                variant="neonYellow"
-                size="sm"
-                onClick={handleOneTapCalibrate}
-              >
-                Começou a cantar! (1 toque)
-              </Button3D>
-              <Button3D
-                type="button"
-                variant="white"
-                size="sm"
-                onClick={handlePreferNativeVideoLyrics}
-              >
-                Ocultar letra
-              </Button3D>
-            </div>
-          </div>
-        )}
-
-        {syncNotice && (
-          <div className="rounded-2xl bg-[#E0F9FF] border-2 border-[#00D4FF] px-3 py-2 text-xs text-[#007799] font-extrabold flex items-center justify-center gap-1.5">
-            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-            <span>{syncNotice}</span>
-          </div>
-        )}
-
-        {/* Priority High-Contrast Pure White Lyrics Card */}
-        <section
-          aria-label="Letra sincronizada no ritmo"
-          className="flex-1 min-h-[132px] rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 px-4 py-4 flex flex-col justify-center items-center text-center gap-2"
-        >
-          {isYoutube && syncState.preferVideoNativeLyrics ? (
-            <div className="space-y-2">
-              <p className="text-sm font-extrabold text-[#0F172A]">
-                Letra do PiuKê ocultada nesta música
-              </p>
-              <p className="text-xs text-[#64748B]">
-                Você escolheu acompanhar pelo vídeo acima. Pode reexibir a legenda quando quiser.
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                {stageLyrics.length > 0 && (
-                  <Button3D
-                    type="button"
-                    variant="white"
-                    size="sm"
-                    onClick={() =>
-                      setSyncState((prev) => ({ ...prev, preferVideoNativeLyrics: false }))
-                    }
-                  >
-                    <Eye className="w-3.5 h-3.5 text-[#0099CC]" />
-                    <span>Mostrar letra do PiuKê</span>
-                  </Button3D>
-                )}
-                <Button3D
-                  type="button"
-                  variant="white"
-                  size="sm"
-                  onClick={openLyricsEditorModal}
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-[#D97706]" />
-                  <span>Gerar / Editar letra com IA</span>
-                </Button3D>
-              </div>
-            </div>
-          ) : stageLyrics.length > 0 ? (
-            <>
-              {/* 3 pontinhos de contagem regressiva antes do próximo verso */}
-              <div className="h-3.5 flex items-center justify-center gap-2">
-                {visualCue.countdownDots > 0 &&
-                  [1, 2, 3].map((dot) => (
-                    <span
-                      key={dot}
-                      className={`w-2.5 h-2.5 rounded-full transition-all duration-150 ${
-                        dot <= visualCue.countdownDots
-                          ? 'bg-[#00D4FF] scale-110 shadow-[0_0_8px_rgba(0,212,255,0.8)]'
-                          : 'bg-[#E2E8F0] scale-90'
-                      }`}
-                    />
-                  ))}
-              </div>
-
-              {/* Verso Atual: preenchimento palavra por palavra na ordem certa (funciona perfeitamente em 2+ linhas no celular) */}
-              {visualCue.activeIndex >= 0 ? (
-                visualCue.activeLine?.words && visualCue.activeLine.words.length > 0 ? (
-                  <p className="flex flex-wrap items-baseline justify-center gap-x-[0.3em] gap-y-0.5 text-xl sm:text-2xl font-display font-extrabold leading-snug tracking-tight">
-                    {visualCue.activeLine.words.map((word, wIdx) => {
-                      const wordSpan = Math.max(0.05, word.endSec - word.startSec);
-                      const wordPct = Math.max(
-                        0,
-                        Math.min(100, ((lyricClockSec - word.startSec) / wordSpan) * 100)
-                      );
-                      const isSung = wordPct >= 99.5;
-                      const isUpcoming = wordPct <= 0.5;
-                      return (
-                        <span
-                          key={`${visualCue.activeIndex}-${wIdx}-${word.text}`}
-                          className={`inline-block ${
-                            isSung
-                              ? 'text-[#0099CC]'
-                              : isUpcoming
-                                ? 'text-[#0F172A]'
-                                : ''
-                          }`}
-                          style={
-                            !isSung && !isUpcoming
-                              ? {
-                                  backgroundImage: `linear-gradient(90deg, #0099CC ${wordPct.toFixed(1)}%, #D97706 ${Math.min(100, wordPct + 5).toFixed(1)}%, #0F172A ${Math.min(100, wordPct + 8).toFixed(1)}%)`,
-                                  WebkitBackgroundClip: 'text',
-                                  backgroundClip: 'text',
-                                  WebkitTextFillColor: 'transparent',
-                                }
-                              : undefined
-                          }
-                        >
-                          {word.text}
-                        </span>
-                      );
-                    })}
-                  </p>
-                ) : (
-                  <p
-                    className="text-xl sm:text-2xl font-display font-extrabold leading-snug tracking-tight"
-                    style={{
-                      backgroundImage: `linear-gradient(90deg, #0099CC ${fillPct}%, #D97706 ${Math.min(100, fillPct + 2)}%, #0F172A ${Math.min(100, fillPct + 3)}%)`,
-                      WebkitBackgroundClip: 'text',
-                      backgroundClip: 'text',
-                      WebkitTextFillColor: 'transparent',
-                      color: '#0F172A',
-                    }}
-                  >
-                    {visualCue.currentText}
-                  </p>
-                )
-              ) : (
-                <p className="text-xl font-display font-extrabold text-[#0F172A] leading-snug">
-                  {visualCue.countdownDots > 0
-                    ? `Vai entrar: ${visualCue.currentText}`
-                    : 'Prepare a voz...'}
-                </p>
-              )}
-
-              {/* Próximo Verso */}
-              <p className="text-sm font-bold text-[#64748B] leading-snug min-h-[1.5rem]">
-                {visualCue.nextText || 'Último verso — capricha no final!'}
-              </p>
-
-              {/* Ajuste fino (-0.5s / +0.5s) + Gerar / Editar letra com IA + Ocultar letra */}
-              <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setLyricOffsetSec((v) => Math.round((v - 0.5) * 10) / 10)}
-                  className="min-h-[32px] px-2.5 rounded-xl bg-[#F4F7FA] border border-[#CBD5E1] text-[11px] font-mono font-bold text-[#0F172A] hover:border-[#00D4FF] active:scale-95 transition-all"
-                >
-                  -0.5s
-                </button>
-                <span className="font-mono text-[11px] font-bold text-[#64748B] tabular-nums min-w-[46px]">
-                  {lyricOffsetSec >= 0
-                    ? `+${lyricOffsetSec.toFixed(1)}s`
-                    : `${lyricOffsetSec.toFixed(1)}s`}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setLyricOffsetSec((v) => Math.round((v + 0.5) * 10) / 10)}
-                  className="min-h-[32px] px-2.5 rounded-xl bg-[#F4F7FA] border border-[#CBD5E1] text-[11px] font-mono font-bold text-[#0F172A] hover:border-[#00D4FF] active:scale-95 transition-all"
-                >
-                  +0.5s
-                </button>
-                <button
-                  type="button"
-                  onClick={openLyricsEditorModal}
-                  className="min-h-[32px] px-2.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-[11px] font-bold text-[#92400E] hover:border-[#F59E0B] inline-flex items-center gap-1 active:scale-95 transition-all"
-                >
-                  <Sparkles className="w-3 h-3 text-[#D97706]" />
-                  <span>Letra IA / Editar</span>
-                </button>
-                {isYoutube && (
-                  <button
-                    type="button"
-                    onClick={handlePreferNativeVideoLyrics}
-                    className="min-h-[32px] px-2.5 rounded-xl bg-[#F4F7FA] border border-[#CBD5E1] text-[11px] font-bold text-[#475569] hover:text-[#0F172A] inline-flex items-center gap-1"
-                  >
-                    <EyeOff className="w-3 h-3" />
-                    <span>Ocultar letra</span>
-                  </button>
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="space-y-2.5 w-full max-w-md">
-              <div className="space-y-1">
-                <p className="text-sm font-extrabold text-[#0F172A]">
-                  {isYoutube ? 'Acompanhe a letra pelo vídeo acima' : 'Modo Instrumental Livre'}
-                </p>
-                <p className="text-xs text-[#64748B]">
-                  {stagePlainLyrics
-                    ? 'Encontramos o texto da letra sem marcação de tempo — sincronize com a IA ou edite abaixo.'
-                    : isYoutube
-                      ? 'Sem letra sincronizada no LRCLIB. Você pode cantar pelo vídeo ou gerar com IA.'
-                      : 'Sem letra sincronizada no LRCLIB. Acompanhe a melodia ou gere a letra com IA!'}
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <Button3D
-                  type="button"
-                  variant="gold"
-                  size="sm"
-                  disabled={aiGeneratingLyrics}
-                  onClick={() => handleGenerateLyricsWithAI()}
-                >
-                  {aiGeneratingLyrics ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-3.5 h-3.5" />
-                  )}
-                  <span>
-                    {aiGeneratingLyrics
-                      ? 'Gerando com Gemini...'
-                      : 'Gerar letra sincronizada com IA (Gemini)'}
-                  </span>
-                </Button3D>
-
-                <Button3D
-                  type="button"
-                  variant="white"
-                  size="sm"
-                  disabled={aiGeneratingLyrics}
-                  onClick={openLyricsEditorModal}
-                >
-                  <FileEdit className="w-3.5 h-3.5 text-[#007799]" />
-                  <span>Colar / Editar minha própria letra</span>
-                </Button3D>
-              </div>
-
-              {aiLyricsError && (
-                <p className="text-[11px] font-bold text-[#DC2626] leading-snug" role="alert">
-                  {aiLyricsError}
-                </p>
-              )}
+          {syncNotice && (
+            <div className="rounded-2xl bg-[#E0F9FF] border-2 border-[#00D4FF] px-3 py-2 text-xs text-[#007799] font-extrabold flex items-center justify-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{syncNotice}</span>
             </div>
           )}
-        </section>
+
+          {/* MÓDULO 2: KaraokeLyricsView 60fps (4 linhas estilo Braccato, clique p/ seek, 1 toque, Modo Foco) */}
+          <KaraokeLyricsView
+            lyrics={stageLyrics}
+            plainLyrics={stagePlainLyrics}
+            isYoutube={isYoutube}
+            getCurrentTimeSec={getRealtimeClockSec}
+            autoOffsetSec={syncState.offsetSec}
+            manualOffsetSec={lyricOffsetSec}
+            onAdjustManualOffset={handleAdjustManualOffset}
+            onOneTapCalibrate={handleOneTapCalibrate}
+            onSeekToSec={seekToTime}
+            syncWarning={effectiveSyncWarning}
+            syncDiffSec={effectiveSyncDiffSec}
+            aiSyncing={aiSyncing}
+            aiGeneratingLyrics={aiGeneratingLyrics}
+            aiLyricsError={aiLyricsError}
+            onGenerateWithAi={() => handleGenerateLyricsWithAI()}
+            onOpenLyricsEditor={openLyricsEditorModal}
+            hiddenForTrack={isYoutube && syncState.preferVideoNativeLyrics}
+            onToggleHiddenForTrack={handlePreferNativeVideoLyrics}
+            focusMode={focusMode}
+            onToggleFocusMode={isYoutube ? () => setFocusMode((v) => !v) : undefined}
+          />
 
         {/* Thumb-Zone Transport, Live Voice PA Toggle & Mic Meter */}
         <section className="bg-white border-2 border-[#E2E8F0] border-b-4 rounded-3xl p-3.5 space-y-3">
@@ -2335,17 +2461,17 @@ export function KaraokeStage({
               </div>
             </div>
 
-            {/* Controle Extra (Local / Demo): Voz Guia Original (0% padrão = karaokê puro) */}
+            {/* Controle Extra (Nuvem / Local / Demo): Voz Guia Original (0% padrão = karaokê puro) */}
             {!isYoutube && (
               <div className="rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 p-4 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <span className="text-sm font-extrabold text-[#0F172A] flex items-center gap-1.5">
                       <Music2 className="w-4 h-4 text-[#007799]" />
-                      <span>Voz guia original</span>
+                      <span>Voz Guia Original</span>
                     </span>
                     <span className="text-[11px] text-[#64748B] block">
-                      0% = karaokê puro (graves e bateria preservados) · suba para treinar a melodia
+                      0% = karaokê puro (graves e bateria preservados) · suba 20–30% para treinar
                     </span>
                   </div>
                   <span className="font-mono text-sm font-extrabold text-[#007799] tabular-nums shrink-0">
@@ -2369,6 +2495,53 @@ export function KaraokeStage({
                 </div>
               </div>
             )}
+
+            {/* Módulo 3: Modo Turbo Sem Voz (Cancelamento de Fase < 135 Hz) */}
+            <div
+              title={phaseSupport.supported ? undefined : YOUTUBE_PHASE_BLOCKED_TOOLTIP}
+              className={`rounded-3xl border-2 border-b-4 p-4 space-y-2.5 ${
+                phaseSupport.supported
+                  ? 'bg-white border-[#E2E8F0]'
+                  : 'bg-[#F8FAFC] border-[#E2E8F0] opacity-85'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-sm font-extrabold text-[#0F172A] flex items-center gap-1.5">
+                    <Zap className="w-4 h-4 text-[#D97706] shrink-0" />
+                    <span>Modo Turbo Sem Voz (135 Hz)</span>
+                  </span>
+                  <span className="text-[11px] text-[#64748B] block">
+                    Cancelamento de fase Web Audio preservando graves e bumbo abaixo de 135 Hz
+                  </span>
+                </div>
+                <span className="font-mono text-sm font-extrabold text-[#D97706] tabular-nums shrink-0">
+                  {phaseSupport.supported ? `${Math.round(turboPhaseStrength * 100)}%` : 'OFF'}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                disabled={!phaseSupport.supported}
+                value={phaseSupport.supported ? Math.round(turboPhaseStrength * 100) : 0}
+                onChange={(e) => {
+                  const strength = Number(e.target.value) / 100;
+                  setTurboPhaseStrength(strength);
+                  if (!hasCloudStems) {
+                    setGuideVocalVolume(Number((1 - strength).toFixed(2)));
+                  }
+                }}
+                aria-label="Intensidade do Modo Turbo Sem Voz"
+                className="w-full accent-[#F59E0B] h-2 bg-[#E2E8F0] rounded-lg cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+              />
+              {!phaseSupport.supported && (
+                <p className="text-[11px] font-semibold text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-xl px-2.5 py-1.5 leading-snug">
+                  {YOUTUBE_PHASE_BLOCKED_TOOLTIP}
+                </p>
+              )}
+            </div>
 
             {/* Controle 2: Calibração de atraso Bluetooth / TV */}
             <div className="rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 p-4 space-y-3">
@@ -2427,6 +2600,7 @@ export function KaraokeStage({
                 size="md"
                 onClick={() => {
                   setGuideVocalVolume(0);
+                  setTurboPhaseStrength(0);
                   setMusicVolume(0.75);
                   if (noisyRoomSuppressionRef.current) {
                     handleToggleNoisyRoomSuppression();

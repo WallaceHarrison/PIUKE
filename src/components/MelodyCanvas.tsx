@@ -19,12 +19,14 @@ interface MelodyCanvasProps {
   isPlaying: boolean;
   mode?: 'reference' | 'youtube';
   compact?: boolean;
+  goldenNoteActive?: boolean;
+  goldenBonusPoints?: number;
 }
 
 /**
  * Canvas animado de 60fps com barras horizontais estilo Videokê iFun.
- * Exibe os blocos de gabarito da voz isolada (ou pista cromática no modo YouTube)
- * e o rastro da voz do cantor em tempo real via YIN.
+ * Exibe os blocos de gabarito da voz isolada (ou pista cromática no modo YouTube),
+ * o rastro da voz do cantor em tempo real via YIN e o brilho dourado de Notas de Ouro (+2x bônus).
  */
 export function MelodyCanvas({
   referenceTrack,
@@ -36,9 +38,13 @@ export function MelodyCanvas({
   isPlaying,
   mode = 'reference',
   compact = false,
+  goldenNoteActive = false,
+  goldenBonusPoints = 0,
 }: MelodyCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number | null>(null);
+  const goldenActiveRef = useRef(goldenNoteActive);
+  goldenActiveRef.current = goldenNoteActive;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -75,9 +81,20 @@ export function MelodyCanvas({
       ctx.save();
       ctx.scale(dpr, dpr);
 
-      // Fundo escuro de alto contraste para o afinador
+      const isGolden = goldenActiveRef.current;
+
+      // Fundo escuro de alto contraste (com brilho dourado suave durante Nota de Ouro)
       ctx.fillStyle = '#0F172A';
       ctx.fillRect(0, 0, width, height);
+      if (isGolden) {
+        const pulse = 0.14 + 0.08 * Math.sin(performance.now() / 140);
+        const grad = ctx.createLinearGradient(0, 0, width, 0);
+        grad.addColorStop(0, `rgba(255, 230, 0, ${pulse})`);
+        grad.addColorStop(0.35, `rgba(245, 158, 11, ${pulse * 1.4})`);
+        grad.addColorStop(1, `rgba(255, 230, 0, ${pulse * 0.6})`);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, width, height);
+      }
 
       const nowSec = currentTimeRef.current;
       const playheadX = width * playheadRatio;
@@ -86,7 +103,9 @@ export function MelodyCanvas({
       const endTime = nowSec + windowSec * (1 - playheadRatio);
 
       // Linhas de grade sutis de semitom
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.08)';
+      ctx.strokeStyle = isGolden
+        ? 'rgba(255, 230, 0, 0.18)'
+        : 'rgba(226, 232, 240, 0.08)';
       ctx.lineWidth = 1;
       for (let i = 0; i < 6; i++) {
         const y = (compact ? 22 : 26) + ((height - (compact ? 36 : 48)) * i) / 5;
@@ -112,9 +131,11 @@ export function MelodyCanvas({
           const y = mapPitchClassToY(frame.midiNote, height);
 
           const isPast = frame.timeSec <= nowSec;
-          ctx.fillStyle = isPast
-            ? 'rgba(0, 212, 255, 0.34)'
-            : 'rgba(255, 230, 0, 0.28)';
+          ctx.fillStyle = isGolden
+            ? 'rgba(255, 230, 0, 0.45)'
+            : isPast
+              ? 'rgba(0, 212, 255, 0.34)'
+              : 'rgba(255, 230, 0, 0.28)';
           ctx.beginPath();
           if (typeof ctx.roundRect === 'function') {
             ctx.roundRect(x, y - barHeight / 2, segW, barHeight, 4);
@@ -124,7 +145,7 @@ export function MelodyCanvas({
           ctx.fill();
 
           // Linha central nítida da melodia guia
-          ctx.fillStyle = isPast ? '#00D4FF' : '#FFE600';
+          ctx.fillStyle = isGolden ? '#FFE600' : isPast ? '#00D4FF' : '#FFE600';
           ctx.fillRect(x, y - 2, segW, 4);
         }
       }
@@ -143,7 +164,7 @@ export function MelodyCanvas({
         const x = playheadX + (alignedTime - nowSec) * pxPerSec;
         const y = mapPitchClassToY(s.midiNote, height);
 
-        let color = '#00D4FF';
+        let color = isGolden ? '#FFE600' : '#00D4FF';
         if (mode === 'youtube') {
           const centErr = Math.abs(s.midiNote - Math.round(s.midiNote));
           if (centErr <= ytTol) {
@@ -179,13 +200,13 @@ export function MelodyCanvas({
 
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+        ctx.arc(x, y, isGolden ? 5.2 : 4.5, 0, Math.PI * 2);
         ctx.fill();
       }
 
       // Linha vertical do cursor ("agora")
-      ctx.strokeStyle = activeHit ? '#FFE600' : 'rgba(241, 245, 249, 0.55)';
-      ctx.lineWidth = activeHit ? 2.5 : 1.5;
+      ctx.strokeStyle = isGolden || activeHit ? '#FFE600' : 'rgba(241, 245, 249, 0.55)';
+      ctx.lineWidth = isGolden ? 3 : activeHit ? 2.5 : 1.5;
       ctx.beginPath();
       ctx.moveTo(playheadX, 10);
       ctx.lineTo(playheadX, height - 10);
@@ -194,20 +215,24 @@ export function MelodyCanvas({
       // Indicador pulsante na posição atual da voz do cantor
       if (currentSingerMidi !== null) {
         const curY = mapPitchClassToY(currentSingerMidi, height);
-        ctx.fillStyle = activeHit ? 'rgba(255, 230, 0, 0.28)' : 'rgba(0, 212, 255, 0.28)';
+        ctx.fillStyle = isGolden
+          ? 'rgba(255, 230, 0, 0.45)'
+          : activeHit
+            ? 'rgba(255, 230, 0, 0.28)'
+            : 'rgba(0, 212, 255, 0.28)';
         ctx.beginPath();
-        ctx.arc(playheadX, curY, 13, 0, Math.PI * 2);
+        ctx.arc(playheadX, curY, isGolden ? 18 : 13, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = activeHit ? '#FFE600' : '#00D4FF';
+        ctx.fillStyle = isGolden || activeHit ? '#FFE600' : '#00D4FF';
         ctx.beginPath();
-        ctx.arc(playheadX, curY, 6, 0, Math.PI * 2);
+        ctx.arc(playheadX, curY, isGolden ? 7.5 : 6, 0, Math.PI * 2);
         ctx.fill();
       }
 
       // Legenda sutil no canto superior esquerdo
       ctx.font = '700 11px "JetBrains Mono", monospace';
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.8)';
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
       const noteText =
         currentSingerMidi !== null
           ? `Sua voz: ${midiToNoteName(currentSingerMidi)}`
@@ -216,7 +241,10 @@ export function MelodyCanvas({
             : 'Cante no microfone';
       ctx.fillText(noteText, 12, 16);
 
-      if (activeHit) {
+      if (isGolden) {
+        ctx.fillStyle = '#FFE600';
+        ctx.fillText('★ NOTA DE OURO · 2X', Math.max(12, width - 146), 16);
+      } else if (activeHit) {
         ctx.fillStyle = '#FFE600';
         ctx.fillText('NA MOSCA!', width - 78, 16);
       }
@@ -232,7 +260,13 @@ export function MelodyCanvas({
   }, [referenceTrack, singerSamplesRef, currentTimeRef, currentSingerMidi, difficulty, offsetMs, isPlaying, mode, compact]);
 
   return (
-    <div className="w-full rounded-3xl overflow-hidden border-2 border-[#0F172A] border-b-4 bg-[#0F172A] shadow-sm">
+    <div
+      className={`w-full rounded-3xl overflow-hidden border-2 border-b-4 bg-[#0F172A] transition-all duration-300 ${
+        goldenNoteActive
+          ? 'border-[#FFE600] shadow-[0_0_22px_rgba(255,230,0,0.45)]'
+          : 'border-[#0F172A] shadow-sm'
+      }`}
+    >
       <canvas
         ref={canvasRef}
         className={`w-full block ${
@@ -242,6 +276,14 @@ export function MelodyCanvas({
         }`}
         aria-label="Barras de melodia estilo iFun em tempo real"
       />
+      {goldenBonusPoints > 0 && (
+        <div className="bg-[#1E293B] border-t border-[#FFE600]/30 px-3 py-1 flex items-center justify-between text-[10px] font-mono font-extrabold">
+          <span className="text-[#FFE600]">
+            {goldenNoteActive ? '★ BÔNUS DE OURO ATIVO (2X)' : '★ Notas de Ouro acumuladas'}
+          </span>
+          <span className="text-[#FFE600] tabular-nums">+{goldenBonusPoints} pts</span>
+        </div>
+      )}
     </div>
   );
 }

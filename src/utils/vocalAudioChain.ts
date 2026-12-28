@@ -1,9 +1,10 @@
 export interface VocalChainControls {
   analyserDryForYin: AnalyserNode;
+  usingAudioWorklet: boolean;
   setMonitorEnabled: (enabled: boolean) => void;
   setMicVolume: (volume01: number) => void; // 0.0 a 1.4
   setEchoAmount: (amount01: number) => void; // 0.0 a 0.40 (reverb de sala + eco sutil)
-  setGateThreshold: (rmsThreshold: number) => void; // 0.01 a 0.08 (0.018 padrão, 0.032 Modo TV/Festa)
+  setGateThreshold: (rmsThreshold: number) => void; // 0.01 a 0.08 (0.015 padrão, 0.030 Modo TV/Festa)
   updateGateAndGetRms: (timeDomainBuffer: Float32Array<ArrayBuffer>) => number;
   getLatencyWarning: () => Promise<string | null>;
   destroy: () => void;
@@ -13,6 +14,72 @@ export interface VocalChainOptions {
   initialMonitorEnabled?: boolean;
   /** Filtro extra do navegador para ambientes muito barulhentos (padrão false para não abafar notas cantadas) */
   noisyRoomSuppression?: boolean;
+}
+
+const PITCH_WORKLET_NAME = 'piuke-pitch-capture';
+const PITCH_WORKLET_CODE = `
+class PiukePitchCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._buf = new Float32Array(512);
+    this._pos = 0;
+  }
+  process(inputs) {
+    const input = inputs[0];
+    if (input && input[0] && input[0].length > 0) {
+      const ch = input[0];
+      for (let i = 0; i < ch.length; i++) {
+        this._buf[this._pos++] = ch[i];
+        if (this._pos >= this._buf.length) {
+          this.port.postMessage(this._buf.slice(0));
+          this._pos = 0;
+        }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('${PITCH_WORKLET_NAME}', PiukePitchCaptureProcessor);
+`;
+
+const registeredWorkletContexts = new WeakSet<AudioContext>();
+
+async function attachPitchWorkletIfSupported(
+  audioCtx: AudioContext,
+  sourceNode: AudioNode,
+  ringBuffer: Float32Array
+): Promise<AudioWorkletNode | null> {
+  if (typeof AudioWorkletNode === 'undefined' || !audioCtx.audioWorklet) {
+    return null;
+  }
+  try {
+    if (!registeredWorkletContexts.has(audioCtx)) {
+      const blob = new Blob([PITCH_WORKLET_CODE], { type: 'application/javascript' });
+      const url = URL.createObjectURL(blob);
+      try {
+        await audioCtx.audioWorklet.addModule(url);
+        registeredWorkletContexts.add(audioCtx);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    const workletNode = new AudioWorkletNode(audioCtx, PITCH_WORKLET_NAME);
+    workletNode.port.onmessage = (event: MessageEvent<Float32Array>) => {
+      const chunk = event.data;
+      if (!(chunk instanceof Float32Array) || chunk.length === 0) return;
+      if (chunk.length >= ringBuffer.length) {
+        ringBuffer.set(chunk.subarray(chunk.length - ringBuffer.length));
+      } else {
+        ringBuffer.copyWithin(0, chunk.length);
+        ringBuffer.set(chunk, ringBuffer.length - chunk.length);
+      }
+    };
+    sourceNode.connect(workletNode);
+    return workletNode;
+  } catch {
+    // Fallback seguro para AnalyserNode caso WebView Android restrinja AudioWorklet/Blob
+    return null;
+  }
 }
 
 /**
@@ -61,7 +128,7 @@ function buildKaraokeReverbIR(audioCtx: AudioContext, durationSec = 1.1): AudioB
 
 /**
  * Cria dois caminhos isolados para o microfone:
- * 1) Ramo A (SECO) -> vai exclusivamente para o motor de nota YIN (sem efeitos, nunca vai ao alto-falante).
+ * 1) Ramo A (SECO) -> AudioWorklet de baixa latência (com fallback seguro para AnalyserNode) p/ motor YIN.
  * 2) Ramo B (MESA DE KARAOKÊ) ->
  *    High-Pass 85 Hz -> EQ Vocal Quente (+2 dB @ 220 Hz, +2.5 dB @ 3.2 kHz) ->
  *    Compressor de Nivelamento (-22 dB, 3.5:1 + makeup 1.35x) ->
@@ -81,13 +148,12 @@ export async function createDualVocalChain(
   const initialMonitorEnabled = Boolean(options.initialMonitorEnabled);
   const noisyRoomSuppression = Boolean(options.noisyRoomSuppression);
 
-  // noiseSuppression = false por padrão ao cantar: evita que o filtro de chamada do Android
-  // abafe ou corte notas sustentadas no meio da frase.
+  // Baixa latência para canto e afinador YIN: desliga DSP de chamada por padrão
   let stream: MediaStream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: !initialMonitorEnabled,
+        echoCancellation: false,
         noiseSuppression: noisyRoomSuppression,
         autoGainControl: false,
       },
@@ -102,7 +168,7 @@ export async function createDualVocalChain(
 
   const micSource = audioCtx.createMediaStreamSource(stream);
 
-  // === RAMO A: SECO PARA O MOTOR YIN (NÃO CONECTA NA SAÍDA) ===
+  // === RAMO A: SECO PARA O MOTOR YIN (AudioWorklet + fallback AnalyserNode) ===
   const yinHighpass = audioCtx.createBiquadFilter();
   yinHighpass.type = 'highpass';
   yinHighpass.frequency.value = 85;
@@ -114,6 +180,14 @@ export async function createDualVocalChain(
 
   micSource.connect(yinHighpass);
   yinHighpass.connect(analyserDryForYin);
+
+  const workletRingBuffer = new Float32Array(analyserDryForYin.fftSize);
+  const pitchWorkletNode = await attachPitchWorkletIfSupported(
+    audioCtx,
+    yinHighpass,
+    workletRingBuffer
+  );
+  const usingAudioWorklet = Boolean(pitchWorkletNode);
 
   // === RAMO B: CADEIA NATURAL DE MESA DE KARAOKÊ ===
   // 1. High-Pass suave em 85 Hz (remove sopro/sub-grave sem tirar o corpo natural da voz)
@@ -228,6 +302,7 @@ export async function createDualVocalChain(
 
   return {
     analyserDryForYin,
+    usingAudioWorklet,
     setMonitorEnabled(enabled: boolean) {
       monitorEnabled = enabled;
       applyMasterGain();
@@ -248,11 +323,15 @@ export async function createDualVocalChain(
       gateThreshold = Math.max(0.01, Math.min(0.08, threshold));
     },
     /**
-     * Expander suave com hold time de 220 ms e piso mínimo 0.12:
-     * evita cortar o final das notas/palavras e reduz vazamento nas pausas sem cortes secos.
+     * Lê o buffer seco de baixa latência (AudioWorklet se disponível, ou AnalyserNode como fallback)
+     * e aplica Expander suave com hold time de 220 ms e piso mínimo 0.12.
      */
     updateGateAndGetRms(buffer: Float32Array<ArrayBuffer>): number {
-      analyserDryForYin.getFloatTimeDomainData(buffer);
+      if (usingAudioWorklet && workletRingBuffer.length === buffer.length) {
+        buffer.set(workletRingBuffer);
+      } else {
+        analyserDryForYin.getFloatTimeDomainData(buffer);
+      }
       let sum = 0;
       for (let i = 0; i < buffer.length; i++) sum += buffer[i] * buffer[i];
       const rms = Math.sqrt(sum / buffer.length);
@@ -296,6 +375,14 @@ export async function createDualVocalChain(
     },
     destroy() {
       stream.getTracks().forEach((t) => t.stop());
+      if (pitchWorkletNode) {
+        pitchWorkletNode.port.onmessage = null;
+        try {
+          pitchWorkletNode.disconnect();
+        } catch {
+          // já desconectado
+        }
+      }
       const nodes: AudioNode[] = [
         micSource,
         yinHighpass,

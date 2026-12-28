@@ -11,6 +11,7 @@ import {
   Mic2,
   Play,
   Plus,
+  QrCode,
   Search,
   ShieldCheck,
   Sparkles,
@@ -32,18 +33,30 @@ import {
   cleanSongMetadataWithGemini,
   clearSavedSession,
   consumeSongCredit,
+  createPartySession,
   fetchBootstrapStatus,
   fetchCurrentUser,
+  fetchPartyQueue,
   generateLyricsWithGemini,
   loadSavedSession,
   logoutUser,
   pingServerHealth,
+  removePartyQueueItem,
   saveSession,
   searchYouTubeSongs,
   UserSession,
   YouTubeSearchResult,
 } from './services/apiClient';
+import {
+  fetchMultiSourceLyrics,
+  MAX_DURATION_SECONDS,
+} from './services/lyricsEngine';
 import { TvBridgeClient, TvConnectionStatus } from './services/tvSync';
+import {
+  getPreloadedTrackMeta,
+  PreloadedTrackMeta,
+  QueuePreloadCandidate,
+} from './hooks/useDualStemPlayer';
 import {
   encodeAudioToMono8kWavBase64,
   getCachedTrackCount,
@@ -63,7 +76,6 @@ import {
 } from './utils/gamificationStore';
 import {
   enrichLyricsWithWordTimings,
-  fetchLyricsBundle,
   LyricLine,
   parseLRC,
 } from './utils/lrclib';
@@ -79,6 +91,8 @@ import { ActiveSongItem, KaraokeStage } from './components/KaraokeStage';
 import { LoginView } from './components/LoginView';
 import { MediaCustomizerModal } from './components/MediaCustomizerModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PartyGuestView } from './components/PartyGuestView';
+import { PartyQrModal } from './components/PartyQrModal';
 import { PixPaywallModal } from './components/PixPaywallModal';
 import { ScorecardView } from './components/ScorecardView';
 import { TvBridgeModal } from './components/TvBridgeModal';
@@ -131,7 +145,21 @@ const CURATED_COLLECTIONS = [
   },
 ];
 
+function extractPartySessionFromPath(): string | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(/^\/festa\/([a-zA-Z0-9_-]{6,32})\/?$/);
+  return match ? match[1].toUpperCase() : null;
+}
+
 export default function App() {
+  const partyRouteSessionId = extractPartySessionFromPath();
+  if (partyRouteSessionId) {
+    return <PartyGuestView sessionId={partyRouteSessionId} />;
+  }
+  return <PiukeMainApp />;
+}
+
+function PiukeMainApp() {
   const initialSavedSession = useMemo(() => loadSavedSession(), []);
   const [bootstrap, setBootstrap] = useState<BootstrapStatus | null>(null);
   const [session, setSession] = useState<UserSession | null>(initialSavedSession);
@@ -170,6 +198,14 @@ export default function App() {
   const [showTvModal, setShowTvModal] = useState(false);
   const [showMediaModal, setShowMediaModal] = useState(false);
   const [showAndroidModal, setShowAndroidModal] = useState(false);
+
+  // Modo Festa (QR Code): fila colaborativa em tempo real para convidados sem login
+  const [partySessionId, setPartySessionId] = useState<string | null>(null);
+  const [showPartyQrModal, setShowPartyQrModal] = useState(false);
+  const [partyCreating, setPartyCreating] = useState(false);
+  const [partyError, setPartyError] = useState<string | null>(null);
+  const seenPartyItemIdsRef = useRef<Set<string>>(new Set());
+
   const [showIntro, setShowIntro] = useState(() => !initialSavedSession);
   const [introRevealSignal, setIntroRevealSignal] = useState(0);
   const [tvStatus, setTvStatus] = useState<TvConnectionStatus>('disconnected');
@@ -253,6 +289,7 @@ export default function App() {
     showTvModal,
     showMediaModal,
     showAndroidModal,
+    showPartyQrModal,
   });
   backStateRef.current = {
     viewMode,
@@ -261,9 +298,11 @@ export default function App() {
     showTvModal,
     showMediaModal,
     showAndroidModal,
+    showPartyQrModal,
   };
 
   const hasOpenBackLayer =
+    showPartyQrModal ||
     showAndroidModal ||
     showMediaModal ||
     showTvModal ||
@@ -286,7 +325,9 @@ export default function App() {
     const handlePopState = () => {
       backGuardActiveRef.current = false;
       const st = backStateRef.current;
-      if (st.showAndroidModal) {
+      if (st.showPartyQrModal) {
+        setShowPartyQrModal(false);
+      } else if (st.showAndroidModal) {
         setShowAndroidModal(false);
       } else if (st.showMediaModal) {
         setShowMediaModal(false);
@@ -503,8 +544,17 @@ export default function App() {
       if (!session) {
         throw new Error('Sessão expirada.');
       }
+      if (item.durationSec && item.durationSec > MAX_DURATION_SECONDS) {
+        showToast(
+          `Vídeo com mais de 7 min (${Math.round(item.durationSec / 60)} min): IA desativada, abrindo em Modo YouTube simples.`
+        );
+      }
       const cleaned = await cleanSongMetadataWithGemini(session.token, item.title);
-      const bundle = await fetchLyricsBundle(cleaned.artist, cleaned.title);
+      const bundle = await fetchMultiSourceLyrics({
+        artist: cleaned.artist,
+        title: cleaned.title || item.title,
+        videoDurationSec: item.durationSec || undefined,
+      });
       return {
         key: `yt:${item.videoId}`,
         title: cleaned.title || item.title,
@@ -512,13 +562,16 @@ export default function App() {
         sourceType: 'youtube',
         youtubeVideoId: item.videoId,
         youtubeThumbnail: item.thumbnail,
-        lyrics: bundle.synced,
+        lyrics: bundle.lines,
         plainLyrics: bundle.plainText || undefined,
-        durationSec: item.durationSec || bundle.durationSec || undefined,
-        lrclibDurationSec: bundle.durationSec || undefined,
+        lyricsSource: bundle.source,
+        durationSec: item.durationSec || bundle.lyricsDurationSec || undefined,
+        lrclibDurationSec: bundle.lyricsDurationSec || undefined,
+        syncWarning: bundle.syncWarning,
+        syncDiffSec: bundle.syncDiffSec,
       };
     },
-    [session]
+    [session, showToast]
   );
 
   const handlePlayYoutubeResult = async (item: YouTubeSearchResult) => {
@@ -562,11 +615,14 @@ export default function App() {
       const added: ActiveSongItem[] = [];
       for (const file of Array.from(files)) {
         const cleaned = await cleanSongMetadataWithGemini(session.token, file.name);
-        const bundle = await fetchLyricsBundle(cleaned.artist, cleaned.title);
-        let syncedLyrics = bundle.synced;
-        let durationSec = bundle.durationSec;
+        const bundle = await fetchMultiSourceLyrics({
+          artist: cleaned.artist,
+          title: cleaned.title || file.name,
+        });
+        let syncedLyrics = bundle.lines;
+        let durationSec = bundle.lyricsDurationSec;
 
-        // Opcional: gera letra sincronizada com Gemini grátis se o toggle estiver ligado e o LRCLIB não achou LRC
+        // Opcional: gera letra sincronizada com IA apenas se <= 420s (7 min) e multi-fonte não achou LRC
         if (syncedLyrics.length === 0 && autoAiLyricsOnImport) {
           try {
             let audioBase64: string | undefined;
@@ -579,18 +635,22 @@ export default function App() {
             } catch {
               // segue em modo texto/metadados caso o navegador não decodifique antes do palco
             }
-            const aiRes = await generateLyricsWithGemini(session.token, {
-              title: cleaned.title || file.name,
-              artist: cleaned.artist,
-              durationSec: durationSec || 180,
-              plainLyrics: bundle.plainText || undefined,
-              audioBase64,
-              mimeType,
-            });
-            const parsed = parseLRC(aiRes.lrc, durationSec);
-            if (parsed.length > 0) {
-              syncedLyrics = parsed;
-              aiGeneratedCount += 1;
+            if (durationSec && durationSec > MAX_DURATION_SECONDS) {
+              aiFailedNotice = 'limite de 7 min para IA excedido';
+            } else {
+              const aiRes = await generateLyricsWithGemini(session.token, {
+                title: cleaned.title || file.name,
+                artist: cleaned.artist,
+                durationSec: durationSec || 180,
+                plainLyrics: bundle.plainText || undefined,
+                audioBase64,
+                mimeType,
+              });
+              const parsed = parseLRC(aiRes.lrc, durationSec);
+              if (parsed.length > 0) {
+                syncedLyrics = parsed;
+                aiGeneratedCount += 1;
+              }
             }
           } catch (err) {
             aiFailedNotice = (err as Error).message || 'IA indisponível no momento.';
@@ -605,8 +665,11 @@ export default function App() {
           file,
           lyrics: syncedLyrics,
           plainLyrics: bundle.plainText || undefined,
+          lyricsSource: syncedLyrics.length > 0 ? bundle.source : 'none',
           durationSec,
-          lrclibDurationSec: bundle.durationSec,
+          lrclibDurationSec: bundle.lyricsDurationSec,
+          syncWarning: bundle.syncWarning,
+          syncDiffSec: bundle.syncDiffSec,
         };
         added.push(songItem);
       }
@@ -619,7 +682,7 @@ export default function App() {
         const lyricLabel =
           added[0].lyrics.length > 0
             ? aiGeneratedCount > 0
-              ? 'letra sincronizada via IA Gemini'
+              ? 'letra sincronizada via IA'
               : 'letra sincronizada encontrada'
             : aiFailedNotice
               ? `modo instrumental (${aiFailedNotice})`
@@ -652,6 +715,131 @@ export default function App() {
     []
   );
 
+  // Pré-carregamento silencioso: aplica capa iTunes + letra multi-fonte em memória na próxima faixa da fila
+  const nextQueueCandidate = useMemo<QueuePreloadCandidate | null>(() => {
+    const next = queue[0];
+    if (!next) return null;
+    return {
+      key: next.key,
+      title: next.title,
+      artist: next.artist,
+      durationSec: next.durationSec,
+      hasLyrics: next.lyrics.length > 0,
+    };
+  }, [queue]);
+
+  const handlePreloadedTrackMeta = useCallback((songKey: string, meta: PreloadedTrackMeta) => {
+    setQueue((prev) =>
+      prev.map((item) => {
+        if (item.key !== songKey) return item;
+        const hasNewLyrics =
+          item.lyrics.length === 0 && Boolean(meta.lyricsResult?.lines.length);
+        return {
+          ...item,
+          artworkUrl: meta.artworkUrl || item.artworkUrl,
+          lyrics: hasNewLyrics ? meta.lyricsResult!.lines : item.lyrics,
+          plainLyrics: item.plainLyrics || meta.lyricsResult?.plainText || undefined,
+          lyricsSource: hasNewLyrics ? meta.lyricsResult!.source : item.lyricsSource,
+          lrclibDurationSec:
+            item.lrclibDurationSec || meta.lyricsResult?.lyricsDurationSec || undefined,
+          syncWarning: item.syncWarning || meta.lyricsResult?.syncWarning,
+          syncDiffSec: item.syncDiffSec || meta.lyricsResult?.syncDiffSec,
+        };
+      })
+    );
+  }, []);
+
+  // Modo Festa (QR Code): cria sala de convidados no servidor
+  const handleCreatePartySession = useCallback(async () => {
+    if (!session || partyCreating) return;
+    setPartyCreating(true);
+    setPartyError(null);
+    try {
+      const created = await createPartySession(session.token);
+      setPartySessionId(created.sessionId);
+    } catch (err) {
+      setPartyError(
+        (err as Error).message || 'Não foi possível criar a sala de festa agora.'
+      );
+    } finally {
+      setPartyCreating(false);
+    }
+  }, [partyCreating, session]);
+
+  // Polling silencioso (4s) da fila colaborativa de convidados enquanto o Modo Festa estiver ativo
+  useEffect(() => {
+    if (!partySessionId || !session) return;
+    let cancelled = false;
+
+    const syncPartyQueue = async () => {
+      try {
+        const res = await fetchPartyQueue(partySessionId);
+        if (cancelled || !res) return;
+        const freshItems = (res.queue || []).filter(
+          (item) => !seenPartyItemIdsRef.current.has(item.id)
+        );
+        if (freshItems.length === 0) return;
+
+        for (const item of freshItems) {
+          seenPartyItemIdsRef.current.add(item.id);
+          if (!item.youtubeVideoId) continue;
+
+          const songKey = `yt:${item.youtubeVideoId}:party:${item.id}`;
+          const newEntry: ActiveSongItem = {
+            key: songKey,
+            title: item.title,
+            artist: item.artist,
+            sourceType: 'youtube',
+            youtubeVideoId: item.youtubeVideoId,
+            youtubeThumbnail: item.thumbnail,
+            lyrics: [],
+            durationSec: item.durationSec,
+            requestedBy: item.singerName,
+            partyItemId: item.id,
+          };
+
+          setQueue((prev) => [...prev, newEntry]);
+          showToast(`Pedido na fila: "${item.title}" (${item.singerName})!`);
+
+          // Busca letra multi-fonte em segundo plano sem atrasar o pedido na fila
+          fetchMultiSourceLyrics({
+            artist: item.artist,
+            title: item.title,
+            videoDurationSec: item.durationSec,
+          })
+            .then((bundle) => {
+              if (cancelled || bundle.lines.length === 0) return;
+              setQueue((prev) =>
+                prev.map((q) =>
+                  q.key === songKey
+                    ? {
+                        ...q,
+                        lyrics: bundle.lines,
+                        plainLyrics: bundle.plainText || undefined,
+                        lyricsSource: bundle.source,
+                        lrclibDurationSec: bundle.lyricsDurationSec,
+                        syncWarning: bundle.syncWarning,
+                        syncDiffSec: bundle.syncDiffSec,
+                      }
+                    : q
+                )
+              );
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // ignora falhas transitórias de rede durante polling
+      }
+    };
+
+    syncPartyQueue();
+    const timer = window.setInterval(syncPartyQueue, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [partySessionId, session, showToast]);
+
   const addToQueue = (song: ActiveSongItem) => {
     triggerTactileFeedback('light');
     setQueue((prev) => [...prev, song]);
@@ -660,6 +848,10 @@ export default function App() {
 
   const removeFromQueue = (idx: number) => {
     triggerTactileFeedback('light');
+    const target = queue[idx];
+    if (target?.partyItemId && partySessionId && session) {
+      removePartyQueueItem(session.token, partySessionId, target.partyItemId).catch(() => {});
+    }
     setQueue((prev) => prev.filter((_, i) => i !== idx));
   };
 
@@ -668,7 +860,25 @@ export default function App() {
       setViewMode('hub');
       return;
     }
-    const [nextSong, ...rest] = queue;
+    const [rawNextSong, ...rest] = queue;
+    const preloaded = getPreloadedTrackMeta(rawNextSong.key);
+    const nextSong: ActiveSongItem = preloaded
+      ? {
+          ...rawNextSong,
+          artworkUrl: rawNextSong.artworkUrl || preloaded.artworkUrl,
+          lyrics:
+            rawNextSong.lyrics.length > 0
+              ? rawNextSong.lyrics
+              : preloaded.lyricsResult?.lines || [],
+          plainLyrics: rawNextSong.plainLyrics || preloaded.lyricsResult?.plainText || undefined,
+          syncWarning: rawNextSong.syncWarning || preloaded.lyricsResult?.syncWarning,
+          syncDiffSec: rawNextSong.syncDiffSec || preloaded.lyricsResult?.syncDiffSec,
+        }
+      : rawNextSong;
+
+    if (nextSong.partyItemId && partySessionId && session) {
+      removePartyQueueItem(session.token, partySessionId, nextSong.partyItemId).catch(() => {});
+    }
     setQueue(rest);
     launchSong(nextSong);
   };
@@ -740,6 +950,8 @@ export default function App() {
           tvStatus={tvStatus}
           onOpenTvModal={() => setShowTvModal(true)}
           customMedia={customMedia}
+          nextQueueSong={nextQueueCandidate}
+          onPreloadedTrackMeta={handlePreloadedTrackMeta}
           onUpdateSongLyrics={handleUpdateSongLyrics}
           onExit={() => {
             setCacheVersion((v) => v + 1);
@@ -940,33 +1152,56 @@ export default function App() {
 
             {/* Coluna direita em tablets/paisagem: Fila do Palco + Trilhas Demo + Arquivos */}
             <div className="md:col-span-5 space-y-5">
-            {queue.length > 0 && (
-              <GamifiedCard accent="gold" className="p-4 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <div className="w-8 h-8 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] flex items-center justify-center">
-                      <ListMusic className="w-4 h-4 text-[#D97706]" />
-                    </div>
-                    <div>
-                      <h2 className="font-display text-sm font-extrabold text-[#0F172A]">
-                        Fila do Palco ({queue.length})
-                      </h2>
-                      <p className="text-[11px] font-medium text-[#64748B]">
-                        Próxima: {queue[0].title}
-                      </p>
-                    </div>
+            {/* Fila do Palco + Modo Festa (QR Code) */}
+            <GamifiedCard accent="gold" className="p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] flex items-center justify-center shrink-0">
+                    <ListMusic className="w-4 h-4 text-[#D97706]" />
                   </div>
-                  <Button3D
-                    type="button"
-                    variant="gold"
-                    size="sm"
-                    onClick={handleStartNextFromQueue}
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    <span>Cantar próxima</span>
-                  </Button3D>
+                  <div className="min-w-0">
+                    <h2 className="font-display text-sm font-extrabold text-[#0F172A] truncate">
+                      Fila do Palco ({queue.length})
+                    </h2>
+                    <p className="text-[11px] font-medium text-[#64748B] truncate">
+                      {queue.length > 0
+                        ? `Próxima: ${queue[0].title}`
+                        : partySessionId
+                          ? `Modo Festa ativo · Sala ${partySessionId}`
+                          : 'Convide amigos para pedir músicas pelo celular'}
+                    </p>
+                  </div>
                 </div>
 
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <Button3D
+                    type="button"
+                    variant={partySessionId ? 'darkBadge' : 'white'}
+                    size="sm"
+                    onClick={() => {
+                      triggerTactileFeedback('light');
+                      setShowPartyQrModal(true);
+                    }}
+                  >
+                    <QrCode className="w-3.5 h-3.5 text-[#00D4FF]" />
+                    <span>Convidar por QR Code</span>
+                  </Button3D>
+
+                  {queue.length > 0 && (
+                    <Button3D
+                      type="button"
+                      variant="gold"
+                      size="sm"
+                      onClick={handleStartNextFromQueue}
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>Cantar próxima</span>
+                    </Button3D>
+                  )}
+                </div>
+              </div>
+
+              {queue.length > 0 && (
                 <ol className="divide-y divide-[#F1F5F9]">
                   {queue.map((item, idx) => (
                     <li
@@ -974,26 +1209,41 @@ export default function App() {
                       className="py-2 flex items-center justify-between gap-2"
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-mono text-xs font-extrabold text-[#D97706] tabular-nums">
+                        <span className="font-mono text-xs font-extrabold text-[#D97706] tabular-nums shrink-0">
                           {idx + 1}.
                         </span>
-                        <span className="text-xs font-bold text-[#0F172A] truncate">
-                          {item.title}
-                        </span>
+                        {(item.artworkUrl || item.youtubeThumbnail) && (
+                          <img
+                            src={item.artworkUrl || item.youtubeThumbnail}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            className="w-8 h-8 rounded-lg object-cover border border-[#E2E8F0] shrink-0"
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold text-[#0F172A] truncate block">
+                            {item.title}
+                          </span>
+                          {item.requestedBy && (
+                            <span className="text-[10px] font-extrabold text-[#007799] block truncate">
+                              Pedido de {item.requestedBy}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => removeFromQueue(idx)}
                         aria-label={`Remover ${item.title} da fila`}
-                        className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEF2F2]"
+                        className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl text-[#94A3B8] hover:text-[#DC2626] hover:bg-[#FEF2F2] shrink-0"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
                     </li>
                   ))}
                 </ol>
-              </GamifiedCard>
-            )}
+              )}
+            </GamifiedCard>
 
             {/* Trilha Gamificada: Faixas Demo com nota YIN */}
             <section className="space-y-2.5">
@@ -1619,6 +1869,16 @@ export default function App() {
       <AndroidInstallModal
         open={showAndroidModal}
         onClose={() => setShowAndroidModal(false)}
+      />
+
+      <PartyQrModal
+        open={showPartyQrModal}
+        sessionId={partySessionId}
+        creating={partyCreating}
+        error={partyError}
+        guestQueueCount={queue.filter((item) => Boolean(item.requestedBy)).length}
+        onCreateSession={handleCreatePartySession}
+        onClose={() => setShowPartyQrModal(false)}
       />
 
       <OfflineIndicator />

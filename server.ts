@@ -21,6 +21,14 @@ const CHECKOUT_URL_ANNUAL = (process.env.CHECKOUT_URL_ANNUAL || '').trim();
 const RESEND_API_KEY = (process.env.RESEND_API_KEY || '').trim();
 const EMAIL_FROM = (process.env.EMAIL_FROM || 'PiuKê Karaokê <no-reply@piuke.app>').trim();
 const YOUTUBE_API_KEY = (process.env.YOUTUBE_API_KEY || '').trim();
+const GROQ_API_KEY = (process.env.GROQ_API_KEY || '').trim();
+const SEPARATION_WORKER_URL = (process.env.SEPARATION_WORKER_URL || '').trim();
+const R2_ENDPOINT_URL = (process.env.R2_ENDPOINT_URL || '').trim().replace(/\/+$/, '');
+const R2_ACCESS_KEY_ID = (process.env.R2_ACCESS_KEY_ID || '').trim();
+const R2_SECRET_ACCESS_KEY = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
+const R2_BUCKET_NAME = (process.env.R2_BUCKET_NAME || '').trim();
+const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+const MAX_DURATION_SECONDS = 420; // Limite rígido de 7 minutos para qualquer processamento de IA
 const DEFAULT_FREE_TRIAL = Math.min(5, Math.max(2, Number(process.env.PIUKE_FREE_TRIAL_SONGS || 5)));
 const DEFAULT_PRICE_BRL = Math.max(1, Number(process.env.PIUKE_PRICE_BRL || 50.0));
 const DEFAULT_ANNUAL_PRICE_BRL = Math.max(12, Number(process.env.PIUKE_ANNUAL_PRICE_BRL || 420.0));
@@ -640,7 +648,7 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -651,9 +659,10 @@ app.use((req, res, next) => {
 
 const defaultJsonParser = express.json({ limit: '1mb' });
 const lyricsJsonParser = express.json({ limit: '15mb' });
+const transcribeJsonParser = express.json({ limit: '35mb' });
 
 app.use((req, res, next) => {
-  if (req.path === '/api/ai/generate-lyrics') {
+  if (req.path === '/api/ai/generate-lyrics' || req.path === '/api/lyrics/transcribe') {
     next();
     return;
   }
@@ -2369,6 +2378,812 @@ app.post('/api/youtube/resolve', requireAuth, apiUtilityLimiter, async (req, res
   }
   res.json(item);
 });
+
+// =========================================================================
+// MÓDULO 6 — PiuKê 2.0 Backend (Task Locking, Cloudflare R2 48h, Groq Whisper, Modo Festa QR)
+// =========================================================================
+
+const TRACK_ID_REGEX = /^[a-zA-Z0-9._:-]{3,80}$/;
+const PARTY_SESSION_ID_REGEX = /^[a-zA-Z0-9_-]{6,32}$/;
+const STEM_CACHE_TTL_MS = 48 * 60 * 60 * 1000; // 48h
+const PARTY_INACTIVE_TTL_MS = 6 * 60 * 60 * 1000; // 6h
+const MAX_GROQ_AUDIO_BYTES = 25 * 1024 * 1024; // 25 MB
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h === '::1' ||
+    h === '0.0.0.0' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h.endsWith('.localhost')
+  ) {
+    return true;
+  }
+  // IPv6 ULA / link-local
+  if (/^(fc|fd|fe80|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.|::ffff:169\.254\.)/i.test(h)) {
+    return true;
+  }
+  // IPv4 literal checks
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  }
+  return false;
+}
+
+function parseSafePublicHttpUrl(raw: unknown): URL | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1500) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (isPrivateOrLocalHostname(parsed.hostname)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function sha256Hex(data: string | Buffer): string {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function hmacSha256(key: string | Buffer, data: string): Buffer {
+  return crypto.createHmac('sha256', key).update(data).digest();
+}
+
+/**
+ * Executa HEAD S3-compatível (AWS SigV4) no Cloudflare R2 para verificar se o objeto
+ * existe e ainda está dentro do TTL lógico de 48h.
+ */
+async function checkR2ObjectWithinTtl(objectKey: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    // 1) Se credenciais S3 do R2 estiverem configuradas, usa HEAD autenticado SigV4
+    if (R2_ENDPOINT_URL && R2_BUCKET_NAME && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY) {
+      const endpointParsed = parseSafePublicHttpUrl(R2_ENDPOINT_URL);
+      if (endpointParsed) {
+        const cleanKey = objectKey.replace(/^\/+/, '');
+        const canonicalUri = `/${encodeURIComponent(R2_BUCKET_NAME)}/${cleanKey
+          .split('/')
+          .map((seg) => encodeURIComponent(seg))
+          .join('/')}`;
+        const url = `${endpointParsed.origin}${canonicalUri}`;
+        const now = new Date();
+        const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+        const dateStamp = amzDate.slice(0, 8);
+        const region = 'auto';
+        const service = 's3';
+        const payloadHash = sha256Hex('');
+        const canonicalHeaders =
+          `host:${endpointParsed.host}\n` +
+          `x-amz-content-sha256:${payloadHash}\n` +
+          `x-amz-date:${amzDate}\n`;
+        const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
+        const canonicalRequest = [
+          'HEAD',
+          canonicalUri,
+          '',
+          canonicalHeaders,
+          signedHeaders,
+          payloadHash,
+        ].join('\n');
+        const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
+        const stringToSign = [
+          'AWS4-HMAC-SHA256',
+          amzDate,
+          credentialScope,
+          sha256Hex(canonicalRequest),
+        ].join('\n');
+
+        const kDate = hmacSha256(`AWS4${R2_SECRET_ACCESS_KEY}`, dateStamp);
+        const kRegion = hmacSha256(kDate, region);
+        const kService = hmacSha256(kRegion, service);
+        const kSigning = hmacSha256(kService, 'aws4_request');
+        const signature = crypto
+          .createHmac('sha256', kSigning)
+          .update(stringToSign)
+          .digest('hex');
+
+        const authHeader = `AWS4-HMAC-SHA256 Credential=${R2_ACCESS_KEY_ID}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+        const resp = await fetch(url, {
+          method: 'HEAD',
+          signal: controller.signal,
+          headers: {
+            'x-amz-content-sha256': payloadHash,
+            'x-amz-date': amzDate,
+            Authorization: authHeader,
+          },
+        });
+        if (!resp.ok) return false;
+        const lastModified = resp.headers.get('last-modified');
+        if (lastModified) {
+          const ageMs = Date.now() - new Date(lastModified).getTime();
+          if (Number.isFinite(ageMs) && ageMs > STEM_CACHE_TTL_MS) {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
+
+    // 2) Fallback: se apenas R2_PUBLIC_URL estiver configurado, verifica via HEAD público
+    if (R2_PUBLIC_URL) {
+      const publicParsed = parseSafePublicHttpUrl(
+        `${R2_PUBLIC_URL}/${objectKey.replace(/^\/+/, '')}`
+      );
+      if (!publicParsed) return false;
+      const resp = await fetch(publicParsed.toString(), {
+        method: 'HEAD',
+        signal: controller.signal,
+      });
+      if (!resp.ok) return false;
+      const lastModified = resp.headers.get('last-modified');
+      if (lastModified) {
+        const ageMs = Date.now() - new Date(lastModified).getTime();
+        if (Number.isFinite(ageMs) && ageMs > STEM_CACHE_TTL_MS) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+interface PreparedStemsResult {
+  trackId: string;
+  instrumentalUrl: string;
+  vocalsUrl: string;
+  cached: boolean;
+  expiresAt: string;
+}
+
+const stemMemoryCache = new Map<
+  string,
+  { instrumentalUrl: string; vocalsUrl: string; cachedAt: number }
+>();
+const stemTaskLocks = new Map<string, Promise<PreparedStemsResult>>();
+
+// POST /api/karaoke/prepare — Validação <= 420s + Task Locking + Cache Cloudflare R2 (48h) + Modal Worker
+app.post('/api/karaoke/prepare', requireAuth, apiUtilityLimiter, async (req, res) => {
+  const trackId = typeof req.body?.trackId === 'string' ? req.body.trackId.trim() : '';
+  const rawDuration = Number(req.body?.durationSec ?? 0);
+  const rawAudioUrl = req.body?.audioUrl;
+
+  if (!TRACK_ID_REGEX.test(trackId)) {
+    res.status(400).json({ error: 'Identificador da música (trackId) inválido.' });
+    return;
+  }
+
+  if (Number.isFinite(rawDuration) && rawDuration > MAX_DURATION_SECONDS) {
+    res.status(400).json({
+      error: `Limite máximo de 7 minutos (${MAX_DURATION_SECONDS}s) excedido para processamento por IA. Use o Modo YouTube simples.`,
+      maxDurationSec: MAX_DURATION_SECONDS,
+    });
+    return;
+  }
+
+  // 1) Cache instantâneo em memória (48h TTL)
+  const memHit = stemMemoryCache.get(trackId);
+  if (memHit && Date.now() - memHit.cachedAt < STEM_CACHE_TTL_MS) {
+    res.json({
+      trackId,
+      instrumentalUrl: memHit.instrumentalUrl,
+      vocalsUrl: memHit.vocalsUrl,
+      cached: true,
+      expiresAt: new Date(memHit.cachedAt + STEM_CACHE_TTL_MS).toISOString(),
+    });
+    return;
+  }
+
+  // 2) Task Locking em memória: evita duplicar processamento simultâneo para o mesmo trackId
+  const existingTask = stemTaskLocks.get(trackId);
+  if (existingTask) {
+    try {
+      const shared = await existingTask;
+      res.json(shared);
+      return;
+    } catch (err) {
+      res.status(502).json({
+        error: (err as Error).message || 'Falha no processamento compartilhado desta faixa.',
+      });
+      return;
+    }
+  }
+
+  const instKey = `stems/${trackId}/instrumental.mp3`;
+  const vocKey = `stems/${trackId}/vocals.mp3`;
+
+  const taskPromise: Promise<PreparedStemsResult> = (async () => {
+    // 3) Verifica cache no Cloudflare R2 (TTL lógico 48h)
+    if (R2_PUBLIC_URL) {
+      const [instExists, vocExists] = await Promise.all([
+        checkR2ObjectWithinTtl(instKey),
+        checkR2ObjectWithinTtl(vocKey),
+      ]);
+      if (instExists && vocExists) {
+        const instrumentalUrl = `${R2_PUBLIC_URL}/${instKey}`;
+        const vocalsUrl = `${R2_PUBLIC_URL}/${vocKey}`;
+        const now = Date.now();
+        stemMemoryCache.set(trackId, { instrumentalUrl, vocalsUrl, cachedAt: now });
+        return {
+          trackId,
+          instrumentalUrl,
+          vocalsUrl,
+          cached: true,
+          expiresAt: new Date(now + STEM_CACHE_TTL_MS).toISOString(),
+        };
+      }
+    }
+
+    // 4) Cache miss: precisa de SEPARATION_WORKER_URL + audioUrl público válido
+    if (!SEPARATION_WORKER_URL) {
+      throw new Error(
+        'SEPARATION_WORKER_URL não configurada no servidor. Use o Modo Turbo local ou configure o Worker gratuito no Modal.'
+      );
+    }
+
+    const workerUrl = parseSafePublicHttpUrl(SEPARATION_WORKER_URL);
+    if (!workerUrl) {
+      throw new Error('SEPARATION_WORKER_URL inválida no servidor.');
+    }
+
+    const safeAudioUrl = parseSafePublicHttpUrl(rawAudioUrl);
+    if (!safeAudioUrl) {
+      throw new Error(
+        'Informe uma URL pública válida de áudio (audioUrl) para separação por IA em nuvem.'
+      );
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 240_000);
+    try {
+      const workerResp = await fetch(workerUrl.toString(), {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          track_id: trackId,
+          audio_url: safeAudioUrl.toString(),
+          duration_sec: Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : 180,
+        }),
+      });
+
+      const workerData = (await workerResp.json().catch(() => null)) as {
+        instrumental_url?: string;
+        vocals_url?: string;
+        instrumentalUrl?: string;
+        vocalsUrl?: string;
+        error?: string;
+      } | null;
+
+      const instOut = workerData?.instrumental_url || workerData?.instrumentalUrl || '';
+      const vocOut = workerData?.vocals_url || workerData?.vocalsUrl || '';
+
+      if (!workerResp.ok || !instOut || !vocOut) {
+        throw new Error(
+          workerData?.error || 'O Worker externo de separação vocal não retornou os links de streaming.'
+        );
+      }
+
+      const now = Date.now();
+      stemMemoryCache.set(trackId, {
+        instrumentalUrl: instOut,
+        vocalsUrl: vocOut,
+        cachedAt: now,
+      });
+
+      return {
+        trackId,
+        instrumentalUrl: instOut,
+        vocalsUrl: vocOut,
+        cached: false,
+        expiresAt: new Date(now + STEM_CACHE_TTL_MS).toISOString(),
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  })();
+
+  stemTaskLocks.set(trackId, taskPromise);
+  try {
+    const result = await taskPromise;
+    res.json(result);
+  } catch (err) {
+    const msg = (err as Error).message || 'Erro ao preparar stems de karaokê.';
+    const status = msg.includes('SEPARATION_WORKER_URL não configurada') ? 503 : 502;
+    res.status(status).json({ error: msg });
+  } finally {
+    stemTaskLocks.delete(trackId);
+  }
+});
+
+// Converte verbose_json do Groq Whisper (words + segments) para LyricLine[] do KaraokeLyricsView
+interface GroqWord {
+  word?: string;
+  start?: number;
+  end?: number;
+}
+interface GroqSegment {
+  text?: string;
+  start?: number;
+  end?: number;
+}
+
+function buildKaraokeLinesFromGroqVerbose(
+  words: GroqWord[],
+  segments: GroqSegment[]
+): Array<{
+  timeSec: number;
+  endTimeSec: number;
+  text: string;
+  words: Array<{ text: string; startSec: number; endSec: number }>;
+}> {
+  const cleanWords = words
+    .map((w) => ({
+      text: String(w.word || '').trim(),
+      startSec: Number(w.start ?? 0),
+      endSec: Number(w.end ?? 0),
+    }))
+    .filter((w) => w.text.length > 0 && Number.isFinite(w.startSec) && Number.isFinite(w.endSec));
+
+  if (cleanWords.length === 0) {
+    return segments
+      .map((seg) => {
+        const txt = String(seg.text || '').trim();
+        const s = Number(seg.start ?? 0);
+        const e = Math.max(s + 0.5, Number(seg.end ?? s + 2));
+        return {
+          timeSec: Number(s.toFixed(3)),
+          endTimeSec: Number(e.toFixed(3)),
+          text: txt,
+          words: [],
+        };
+      })
+      .filter((l) => l.text.length > 0);
+  }
+
+  // Agrupa palavras por segmento quando disponível, ou em frases de até 8 palavras / pausa > 0.7s
+  const lines: Array<{
+    timeSec: number;
+    endTimeSec: number;
+    text: string;
+    words: Array<{ text: string; startSec: number; endSec: number }>;
+  }> = [];
+
+  let currentBucket: Array<{ text: string; startSec: number; endSec: number }> = [];
+  const flushBucket = () => {
+    if (currentBucket.length === 0) return;
+    const first = currentBucket[0];
+    const last = currentBucket[currentBucket.length - 1];
+    lines.push({
+      timeSec: Number(first.startSec.toFixed(3)),
+      endTimeSec: Number(Math.max(first.startSec + 0.4, last.endSec).toFixed(3)),
+      text: currentBucket.map((w) => w.text).join(' '),
+      words: currentBucket.map((w) => ({
+        text: w.text,
+        startSec: Number(w.startSec.toFixed(3)),
+        endSec: Number(Math.max(w.startSec + 0.05, w.endSec).toFixed(3)),
+      })),
+    });
+    currentBucket = [];
+  };
+
+  for (let i = 0; i < cleanWords.length; i++) {
+    const w = cleanWords[i];
+    const prev = currentBucket[currentBucket.length - 1];
+    const pauseGap = prev ? w.startSec - prev.endSec : 0;
+    const endsSentence = prev ? /[.!?;,]$/.test(prev.text) : false;
+
+    if (
+      currentBucket.length >= 8 ||
+      (currentBucket.length >= 3 && pauseGap > 0.75) ||
+      (currentBucket.length >= 4 && endsSentence)
+    ) {
+      flushBucket();
+    }
+    currentBucket.push(w);
+  }
+  flushBucket();
+
+  return lines;
+}
+
+// POST /api/lyrics/transcribe — Groq Whisper Large v3 Turbo com timestamps palavra por palavra (<= 420s / 25 MB)
+app.post(
+  '/api/lyrics/transcribe',
+  requireAuth,
+  lyricsAiLimiter,
+  transcribeJsonParser,
+  async (req, res) => {
+    if (!GROQ_API_KEY) {
+      res.status(503).json({
+        error:
+          'A chave gratuita GROQ_API_KEY não está configurada no servidor (Render -> Environment). Configure para ativar a legenda palavra por palavra com Groq Whisper.',
+      });
+      return;
+    }
+
+    const rawDuration = Number(req.body?.durationSec ?? 0);
+    if (Number.isFinite(rawDuration) && rawDuration > MAX_DURATION_SECONDS) {
+      res.status(400).json({
+        error: `Limite máximo de 7 minutos (${MAX_DURATION_SECONDS}s) excedido para transcrição por IA.`,
+      });
+      return;
+    }
+
+    const rawAudioUrl = req.body?.audioUrl;
+    const rawAudioBase64 =
+      typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+    const rawMimeType =
+      typeof req.body?.mimeType === 'string'
+        ? req.body.mimeType.trim().toLowerCase()
+        : 'audio/mpeg';
+    const language =
+      typeof req.body?.language === 'string' && /^[a-z]{2}$/i.test(req.body.language.trim())
+        ? req.body.language.trim().toLowerCase()
+        : undefined;
+
+    let audioBuffer: Buffer | null = null;
+    let fileExt = rawMimeType.includes('wav')
+      ? 'wav'
+      : rawMimeType.includes('ogg')
+        ? 'ogg'
+        : rawMimeType.includes('mp4') || rawMimeType.includes('m4a')
+          ? 'm4a'
+          : 'mp3';
+
+    if (rawAudioBase64) {
+      const cleanedB64 = rawAudioBase64
+        .replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, '')
+        .replace(/\s+/g, '');
+      if (!/^[A-Za-z0-9+/=]+$/.test(cleanedB64)) {
+        res.status(400).json({ error: 'Conteúdo de áudio em base64 inválido.' });
+        return;
+      }
+      const decoded = Buffer.from(cleanedB64, 'base64');
+      if (decoded.length < 256 || decoded.length > MAX_GROQ_AUDIO_BYTES) {
+        res.status(400).json({
+          error: 'Áudio fora do tamanho permitido para transcrição (máximo 25 MB).',
+        });
+        return;
+      }
+      audioBuffer = decoded;
+    } else if (rawAudioUrl) {
+      const parsedUrl = parseSafePublicHttpUrl(rawAudioUrl);
+      if (!parsedUrl) {
+        res.status(400).json({ error: 'URL de áudio inválida ou bloqueada por segurança.' });
+        return;
+      }
+      const dlController = new AbortController();
+      const dlTimeout = setTimeout(() => dlController.abort(), 30_000);
+      try {
+        const dlResp = await fetch(parsedUrl.toString(), { signal: dlController.signal });
+        if (!dlResp.ok) {
+          res.status(502).json({ error: 'Não foi possível baixar a faixa de áudio para transcrição.' });
+          return;
+        }
+        const contentLen = Number(dlResp.headers.get('content-length') || 0);
+        if (contentLen > MAX_GROQ_AUDIO_BYTES) {
+          res.status(413).json({ error: 'Faixa de áudio excede o limite de 25 MB do Groq Whisper.' });
+          return;
+        }
+        const arrBuf = await dlResp.arrayBuffer();
+        if (arrBuf.byteLength > MAX_GROQ_AUDIO_BYTES) {
+          res.status(413).json({ error: 'Faixa de áudio excede o limite de 25 MB do Groq Whisper.' });
+          return;
+        }
+        audioBuffer = Buffer.from(arrBuf);
+        if (parsedUrl.pathname.endsWith('.wav')) fileExt = 'wav';
+      } catch {
+        res.status(502).json({ error: 'Tempo esgotado ao baixar o áudio para transcrição.' });
+        return;
+      } finally {
+        clearTimeout(dlTimeout);
+      }
+    } else {
+      res.status(400).json({ error: 'Envie audioUrl ou audioBase64 para transcrever.' });
+      return;
+    }
+
+    try {
+      const form = new FormData();
+      const blob = new Blob([new Uint8Array(audioBuffer)], { type: rawMimeType || 'audio/mpeg' });
+      form.append('file', blob, `vocals.${fileExt}`);
+      form.append('model', 'whisper-large-v3-turbo');
+      form.append('response_format', 'verbose_json');
+      form.append('timestamp_granularities[]', 'word');
+      form.append('timestamp_granularities[]', 'segment');
+      if (language) {
+        form.append('language', language);
+      }
+
+      const groqResp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${GROQ_API_KEY}`,
+        },
+        body: form,
+      });
+
+      const groqData = (await groqResp.json().catch(() => null)) as {
+        text?: string;
+        duration?: number;
+        words?: GroqWord[];
+        segments?: GroqSegment[];
+        error?: { message?: string };
+      } | null;
+
+      if (!groqResp.ok || !groqData) {
+        res.status(502).json({
+          error:
+            groqData?.error?.message ||
+            'Falha na API do Groq Whisper. Verifique a chave GROQ_API_KEY no Render.',
+        });
+        return;
+      }
+
+      const lines = buildKaraokeLinesFromGroqVerbose(
+        Array.isArray(groqData.words) ? groqData.words : [],
+        Array.isArray(groqData.segments) ? groqData.segments : []
+      );
+
+      if (lines.length === 0) {
+        res.status(502).json({
+          error: 'Nenhuma fala/voz cantada foi identificada neste trecho de áudio.',
+        });
+        return;
+      }
+
+      res.json({
+        source: 'groq-whisper',
+        durationSec:
+          typeof groqData.duration === 'number' && Number.isFinite(groqData.duration)
+            ? Math.round(groqData.duration)
+            : rawDuration || undefined,
+        plainText: groqData.text?.trim() || lines.map((l) => l.text).join('\n'),
+        lines,
+      });
+    } catch (err) {
+      console.error('[Groq Whisper transcribe error]', err);
+      res.status(502).json({
+        error: 'Não foi possível concluir a transcrição com Groq Whisper agora.',
+      });
+    }
+  }
+);
+
+// --- Modo Festa (QR Code): Fila temporária em memória com limpeza automática após 6 horas ---
+interface PartyQueueItemRecord {
+  id: string;
+  singerName: string;
+  title: string;
+  artist: string;
+  youtubeVideoId?: string;
+  thumbnail?: string;
+  durationSec?: number;
+  addedAt: string;
+}
+
+interface PartySessionRecord {
+  sessionId: string;
+  hostUsername: string;
+  createdAt: number;
+  lastActivityAt: number;
+  queue: PartyQueueItemRecord[];
+}
+
+const partySessions = new Map<string, PartySessionRecord>();
+
+function cleanupExpiredPartySessions(): void {
+  const now = Date.now();
+  for (const [id, sess] of partySessions.entries()) {
+    if (now - sess.lastActivityAt > PARTY_INACTIVE_TTL_MS) {
+      partySessions.delete(id);
+    }
+  }
+}
+
+setInterval(cleanupExpiredPartySessions, 30 * 60 * 1000).unref();
+
+const partyGuestLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 45,
+  message: 'Muitas ações seguidas na sala da festa. Aguarde alguns segundos.',
+});
+
+app.post('/api/party/create', requireAuth, apiUtilityLimiter, (req: AuthenticatedRequest, res) => {
+  cleanupExpiredPartySessions();
+  const hostUsername = req.authUser!.username;
+
+  // Reutiliza sessão ativa do mesmo anfitrião se já existir
+  for (const sess of partySessions.values()) {
+    if (sess.hostUsername === hostUsername) {
+      sess.lastActivityAt = Date.now();
+      res.json({
+        sessionId: sess.sessionId,
+        hostUsername: sess.hostUsername,
+        queue: sess.queue,
+      });
+      return;
+    }
+  }
+
+  if (partySessions.size >= 500) {
+    cleanupExpiredPartySessions();
+  }
+
+  const sessionId = crypto.randomBytes(4).toString('hex').toUpperCase();
+  const record: PartySessionRecord = {
+    sessionId,
+    hostUsername,
+    createdAt: Date.now(),
+    lastActivityAt: Date.now(),
+    queue: [],
+  };
+  partySessions.set(sessionId, record);
+
+  res.status(201).json({
+    sessionId: record.sessionId,
+    hostUsername: record.hostUsername,
+    queue: record.queue,
+  });
+});
+
+app.get('/api/party/:sessionId/queue', partyGuestLimiter, (req, res) => {
+  cleanupExpiredPartySessions();
+  const sessionId = String(req.params.sessionId || '').trim().toUpperCase();
+  if (!PARTY_SESSION_ID_REGEX.test(sessionId)) {
+    res.status(400).json({ error: 'Código de sala inválido.' });
+    return;
+  }
+  const sess = partySessions.get(sessionId);
+  if (!sess) {
+    res.status(404).json({ error: 'Sala de festa não encontrada ou expirada.' });
+    return;
+  }
+  sess.lastActivityAt = Date.now();
+  res.json({
+    sessionId: sess.sessionId,
+    hostUsername: sess.hostUsername,
+    queue: sess.queue,
+  });
+});
+
+app.get('/api/party/:sessionId/search', partyGuestLimiter, async (req, res) => {
+  cleanupExpiredPartySessions();
+  const sessionId = String(req.params.sessionId || '').trim().toUpperCase();
+  if (!PARTY_SESSION_ID_REGEX.test(sessionId) || !partySessions.has(sessionId)) {
+    res.status(404).json({ error: 'Sala de festa não encontrada ou expirada.' });
+    return;
+  }
+  const rawQuery = typeof req.query?.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
+  if (!rawQuery) {
+    res.status(400).json({ error: 'Digite o nome da música ou artista.' });
+    return;
+  }
+  const searchQuery = /karaok[eê]|playback|instrumental/i.test(rawQuery)
+    ? rawQuery
+    : `${rawQuery} karaoke`;
+
+  let results: YouTubeSearchItem[] = [];
+  if (YOUTUBE_API_KEY) {
+    results = await searchYouTubeWithDataApi(searchQuery);
+  }
+  if (results.length === 0) {
+    results = await searchYouTubePublic(searchQuery);
+  }
+
+  res.json({ results: results.slice(0, 8) });
+});
+
+app.post('/api/party/:sessionId/queue', partyGuestLimiter, (req, res) => {
+  cleanupExpiredPartySessions();
+  const sessionId = String(req.params.sessionId || '').trim().toUpperCase();
+  if (!PARTY_SESSION_ID_REGEX.test(sessionId)) {
+    res.status(400).json({ error: 'Código de sala inválido.' });
+    return;
+  }
+  const sess = partySessions.get(sessionId);
+  if (!sess) {
+    res.status(404).json({ error: 'Sala de festa não encontrada ou expirada.' });
+    return;
+  }
+  if (sess.queue.length >= 40) {
+    res.status(429).json({ error: 'A fila desta festa atingiu o limite de 40 músicas.' });
+    return;
+  }
+
+  const singerName =
+    typeof req.body?.singerName === 'string' ? req.body.singerName.trim().slice(0, 40) : '';
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+  const artist =
+    typeof req.body?.artist === 'string' ? req.body.artist.trim().slice(0, 100) : 'YouTube';
+  const rawVideoId =
+    typeof req.body?.youtubeVideoId === 'string' ? req.body.youtubeVideoId.trim() : '';
+  const youtubeVideoId = YOUTUBE_ID_REGEX.test(rawVideoId) ? rawVideoId : undefined;
+  const rawThumb = typeof req.body?.thumbnail === 'string' ? req.body.thumbnail.trim() : '';
+  const safeThumb = rawThumb && parseSafePublicHttpUrl(rawThumb)?.protocol === 'https:' ? rawThumb : undefined;
+  const rawDur = Number(req.body?.durationSec ?? 0);
+  const durationSec =
+    Number.isFinite(rawDur) && rawDur > 0 ? Math.min(1800, Math.round(rawDur)) : undefined;
+
+  if (singerName.length < 2) {
+    res.status(400).json({ error: 'Informe seu nome (mínimo 2 caracteres).' });
+    return;
+  }
+  if (title.length < 2) {
+    res.status(400).json({ error: 'Informe o nome da música.' });
+    return;
+  }
+  if (durationSec && durationSec > MAX_DURATION_SECONDS) {
+    res.status(400).json({
+      error: `Esta música passa de 7 minutos (${MAX_DURATION_SECONDS}s). Escolha uma versão mais curta.`,
+    });
+    return;
+  }
+
+  const newItem: PartyQueueItemRecord = {
+    id: crypto.randomBytes(6).toString('hex'),
+    singerName,
+    title,
+    artist,
+    youtubeVideoId,
+    thumbnail:
+      safeThumb ||
+      (youtubeVideoId ? `https://i.ytimg.com/vi/${youtubeVideoId}/hqdefault.jpg` : undefined),
+    durationSec,
+    addedAt: new Date().toISOString(),
+  };
+
+  sess.queue.push(newItem);
+  sess.lastActivityAt = Date.now();
+
+  res.status(201).json({
+    ok: true,
+    item: newItem,
+    queue: sess.queue,
+  });
+});
+
+app.delete(
+  '/api/party/:sessionId/queue/:itemId',
+  requireAuth,
+  apiUtilityLimiter,
+  (req: AuthenticatedRequest, res) => {
+    const sessionId = String(req.params.sessionId || '').trim().toUpperCase();
+    const itemId = String(req.params.itemId || '').trim();
+    const sess = partySessions.get(sessionId);
+    if (!sess) {
+      res.status(404).json({ error: 'Sala de festa não encontrada.' });
+      return;
+    }
+    if (sess.hostUsername !== req.authUser!.username && req.authUser!.role !== 'admin') {
+      res.status(403).json({ error: 'Apenas o anfitrião pode remover itens da fila da festa.' });
+      return;
+    }
+    sess.queue = sess.queue.filter((item) => item.id !== itemId);
+    sess.lastActivityAt = Date.now();
+    res.json({ ok: true, queue: sess.queue });
+  }
+);
 
 async function startServer() {
   const httpServer = http.createServer(app);
