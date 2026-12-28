@@ -5,13 +5,17 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  FileEdit,
   Flag,
+  Loader2,
   Mic,
   MicOff,
+  Music2,
   Pause,
   Play,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Tv,
   Volume2,
   VolumeX,
@@ -22,7 +26,9 @@ import {
   DIFFICULTY_LABELS,
   getReactionForScore,
 } from '../config/piukeConfig';
+import { generateLyricsWithGemini } from '../services/apiClient';
 import {
+  encodeAudioToMono8kWavBase64,
   getCachedTrack,
   processAudioInChunks,
   ProcessedChunk,
@@ -30,7 +36,12 @@ import {
   setCachedTrack,
 } from '../utils/audioSeparator';
 import { DemoSongDefinition, synthesizeDemoAudioBuffer } from '../utils/demoTracks';
-import { LyricLine } from '../utils/lrclib';
+import {
+  formatLyricsToLRC,
+  LyricLine,
+  parseLRC,
+  plainTextToSyncedLyrics,
+} from '../utils/lrclib';
 import {
   createDualVocalChain,
   VocalChainControls,
@@ -66,6 +77,7 @@ export interface ActiveSongItem {
   youtubeVideoId?: string;
   youtubeThumbnail?: string;
   lyrics: LyricLine[];
+  plainLyrics?: string;
   durationSec?: number;
   lrclibDurationSec?: number;
 }
@@ -80,6 +92,11 @@ interface KaraokeStageProps {
   tvStatus: TvConnectionStatus;
   onOpenTvModal: () => void;
   customMedia: Partial<Record<CustomMediaSlot, string>>;
+  onUpdateSongLyrics?: (
+    songKey: string,
+    lyrics: LyricLine[],
+    plainLyrics?: string
+  ) => void;
   onExit: () => void;
   onFinish: (score: ScoreBreakdown) => void;
 }
@@ -233,10 +250,23 @@ export function KaraokeStage({
   tvStatus,
   onOpenTvModal,
   customMedia,
+  onUpdateSongLyrics,
   onExit,
   onFinish,
 }: KaraokeStageProps) {
   const isYoutube = song.sourceType === 'youtube' && Boolean(song.youtubeVideoId);
+
+  // Letra ao vivo no palco (pode ser gerada com Gemini ou editada sem reiniciar a música)
+  const [stageLyrics, setStageLyrics] = useState<LyricLine[]>(song.lyrics);
+  const [stagePlainLyrics, setStagePlainLyrics] = useState<string>(song.plainLyrics || '');
+  const [aiGeneratingLyrics, setAiGeneratingLyrics] = useState(false);
+  const [aiLyricsError, setAiLyricsError] = useState<string | null>(null);
+  const [showLyricsModal, setShowLyricsModal] = useState(false);
+  const [lyricsDraftText, setLyricsDraftText] = useState('');
+  const [customAiPrompt, setCustomAiPrompt] = useState('');
+
+  // Voz guia original (0% padrão = karaokê puro; pode subir até 100% em arquivos locais/demo)
+  const [guideVocalVolume, setGuideVocalVolume] = useState(0);
 
   const [stagePhase, setStagePhase] = useState<'preparing' | 'ready' | 'error'>(
     isYoutube ? 'ready' : 'preparing'
@@ -295,6 +325,8 @@ export function KaraokeStage({
   const [replayedNotice, setReplayedNotice] = useState(false);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const guideVocalGainRef = useRef<GainNode | null>(null);
+  const decodedAudioRef = useRef<AudioBuffer | null>(null);
   const vocalChainRef = useRef<VocalChainControls | null>(null);
   const smoothClockRef = useRef<SmoothMediaClock>(new SmoothMediaClock());
 
@@ -317,6 +349,7 @@ export function KaraokeStage({
   const partyTvModeRef = useRef(partyTvMode);
   const voiceVolumeRef = useRef(voiceVolume);
   const echoAmountRef = useRef(echoAmount);
+  const guideVocalVolumeRef = useRef(guideVocalVolume);
 
   const micTimeBufRef = useRef<Float32Array<ArrayBuffer> | null>(null);
   const lastSampleTimeRef = useRef(-1);
@@ -346,9 +379,18 @@ export function KaraokeStage({
     };
   }, [isYoutube, song.durationSec, song.lrclibDurationSec, song.youtubeVideoId]);
 
+  // Atualiza letra local do palco somente ao trocar de faixa (não reinicia o áudio ao editar letra)
+  useEffect(() => {
+    setStageLyrics(song.lyrics);
+    setStagePlainLyrics(song.plainLyrics || '');
+    setAiLyricsError(null);
+    setGuideVocalVolume(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [song.key]);
+
   const lyricTimesSec = useMemo(
-    () => song.lyrics.map((l) => l.timeSec),
-    [song.lyrics]
+    () => stageLyrics.map((l) => l.timeSec),
+    [stageLyrics]
   );
   const lyricTimesRef = useRef<number[]>(lyricTimesSec);
 
@@ -384,6 +426,15 @@ export function KaraokeStage({
   useEffect(() => {
     echoAmountRef.current = echoAmount;
   }, [echoAmount]);
+
+  useEffect(() => {
+    guideVocalVolumeRef.current = guideVocalVolume;
+    const ctx = audioCtxRef.current;
+    const gainNode = guideVocalGainRef.current;
+    if (ctx && gainNode) {
+      gainNode.gain.setTargetAtTime(guideVocalVolume, ctx.currentTime, 0.03);
+    }
+  }, [guideVocalVolume]);
 
   // Aplica controles do Mixer na cadeia vocal dupla em tempo real
   useEffect(() => {
@@ -532,7 +583,7 @@ export function KaraokeStage({
       videoId: song.youtubeVideoId,
       trackSignature: `${song.artist} - ${song.title}`.trim(),
       currentVideoTimeSec: nowSec,
-      lyrics: song.lyrics,
+      lyrics: stageLyrics,
       hasBurnedLyrics: false,
       token: authToken,
     });
@@ -540,7 +591,7 @@ export function KaraokeStage({
     setLyricOffsetSec(0);
     setSyncNotice('Sincronia calibrada e salva para as próximas vezes!');
     window.setTimeout(() => setSyncNotice(null), 3200);
-  }, [authToken, song.artist, song.lyrics, song.title, song.youtubeVideoId]);
+  }, [authToken, song.artist, song.title, song.youtubeVideoId, stageLyrics]);
 
   const handlePreferNativeVideoLyrics = useCallback(async () => {
     if (!song.youtubeVideoId) {
@@ -555,14 +606,134 @@ export function KaraokeStage({
       videoId: song.youtubeVideoId,
       trackSignature: `${song.artist} - ${song.title}`.trim(),
       currentVideoTimeSec: smoothClockRef.current.getTimeSec(),
-      lyrics: song.lyrics,
+      lyrics: stageLyrics,
       hasBurnedLyrics: true,
       token: authToken,
     });
     setSyncState({ ...updated, preferVideoNativeLyrics: true, needsOneTapPrompt: false });
     setSyncNotice('Usando a letra nativa do vídeo do YouTube.');
     window.setTimeout(() => setSyncNotice(null), 3000);
-  }, [authToken, song.artist, song.lyrics, song.title, song.youtubeVideoId]);
+  }, [authToken, song.artist, song.title, song.youtubeVideoId, stageLyrics]);
+
+  const openLyricsEditorModal = useCallback(() => {
+    setAiLyricsError(null);
+    if (stageLyrics.length > 0) {
+      setLyricsDraftText(formatLyricsToLRC(stageLyrics));
+    } else if (stagePlainLyrics) {
+      setLyricsDraftText(stagePlainLyrics);
+    } else {
+      setLyricsDraftText('');
+    }
+    setShowLyricsModal(true);
+  }, [stageLyrics, stagePlainLyrics]);
+
+  const handleApplyPastedLyrics = useCallback(() => {
+    const draft = lyricsDraftText.trim();
+    if (!draft) {
+      setAiLyricsError('Cole os versos ou timestamps LRC antes de aplicar.');
+      return;
+    }
+    const hasTimestamps = /\[\d{1,2}:\d{2}/.test(draft);
+    const parsed = hasTimestamps
+      ? parseLRC(draft, durationRef.current)
+      : plainTextToSyncedLyrics(draft, durationRef.current);
+
+    if (parsed.length === 0) {
+      setAiLyricsError('Não foi possível ler versos válidos no texto colado.');
+      return;
+    }
+
+    const updatedPlain = hasTimestamps ? stagePlainLyrics : draft;
+    setStageLyrics(parsed);
+    setStagePlainLyrics(updatedPlain);
+    setLyricOffsetSec(0);
+    setSyncState((prev) => ({ ...prev, preferVideoNativeLyrics: false }));
+    onUpdateSongLyrics?.(song.key, parsed, updatedPlain);
+    setShowLyricsModal(false);
+    setAiLyricsError(null);
+    setSyncNotice(`Letra aplicada ao vivo (${parsed.length} versos)!`);
+    window.setTimeout(() => setSyncNotice(null), 3200);
+  }, [lyricsDraftText, onUpdateSongLyrics, song.key, stagePlainLyrics]);
+
+  const handleGenerateLyricsWithAI = useCallback(
+    async (options?: { draftText?: string; promptText?: string }) => {
+      if (aiGeneratingLyrics) return;
+      setAiGeneratingLyrics(true);
+      setAiLyricsError(null);
+
+      try {
+        const draftRaw = options?.draftText?.trim() || '';
+        const promptRaw = options?.promptText?.trim() || '';
+        // Remove timestamps LRC caso o usuário queira ressincronizar com a IA
+        const cleanedPlainFromDraft = draftRaw
+          ? draftRaw.replace(/\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*/g, '').trim()
+          : '';
+
+        let audioBase64: string | undefined;
+        let mimeType: string | undefined;
+        let resolvedDuration = Math.round(durationRef.current || song.durationSec || 180);
+
+        // Para arquivo local (MP3/WAV/M4A/OGG), envia WAV mono 8 kHz leve para o Gemini transcrever no tempo real
+        if (!isYoutube && !promptRaw && (decodedAudioRef.current || song.file)) {
+          try {
+            const source = decodedAudioRef.current || song.file!;
+            const encoded = await encodeAudioToMono8kWavBase64(source, 240);
+            audioBase64 = encoded.audioBase64;
+            mimeType = encoded.mimeType;
+            resolvedDuration = Math.round(encoded.durationSec || resolvedDuration);
+          } catch {
+            // Se falhar a compactação de áudio, segue em modo texto/metadados
+          }
+        }
+
+        const res = await generateLyricsWithGemini(authToken, {
+          title: song.title,
+          artist: song.artist,
+          durationSec: resolvedDuration,
+          plainLyrics: cleanedPlainFromDraft || stagePlainLyrics || undefined,
+          customPrompt: promptRaw || undefined,
+          audioBase64,
+          mimeType,
+        });
+
+        const parsed = parseLRC(res.lrc, resolvedDuration);
+        if (parsed.length === 0) {
+          throw new Error('A IA não retornou versos sincronizados válidos.');
+        }
+
+        setStageLyrics(parsed);
+        setLyricsDraftText(res.lrc);
+        setLyricOffsetSec(0);
+        setSyncState((prev) => ({ ...prev, preferVideoNativeLyrics: false }));
+        onUpdateSongLyrics?.(
+          song.key,
+          parsed,
+          cleanedPlainFromDraft || stagePlainLyrics || undefined
+        );
+        setShowLyricsModal(false);
+        setSyncNotice(`Letra sincronizada com IA Gemini (${parsed.length} versos)!`);
+        window.setTimeout(() => setSyncNotice(null), 3600);
+      } catch (err) {
+        setAiLyricsError(
+          (err as Error).message || 'Não foi possível gerar a letra com a IA agora.'
+        );
+      } finally {
+        setAiGeneratingLyrics(false);
+      }
+    },
+    [
+      aiGeneratingLyrics,
+      authToken,
+      isYoutube,
+      onUpdateSongLyrics,
+      song.artist,
+      song.durationSec,
+      song.file,
+      song.key,
+      song.title,
+      stagePlainLyrics,
+    ]
+  );
 
   const scheduleReadyChunks = useCallback(() => {
     const ctx = audioCtxRef.current;
@@ -570,26 +741,40 @@ export function KaraokeStage({
 
     const baseOffset = playbackOffsetRef.current;
     const baseCtxTime = ctxStartTimeRef.current;
+    const guideGain = guideVocalGainRef.current;
 
     for (const chunk of chunksRef.current) {
       if (scheduledChunkIndicesRef.current.has(chunk.index)) continue;
       const chunkEnd = chunk.startSec + chunk.durationSec;
       if (chunkEnd <= baseOffset) continue;
 
-      const src = ctx.createBufferSource();
-      src.buffer = chunk.instrumentalBuffer;
-      src.connect(ctx.destination);
+      const instSrc = ctx.createBufferSource();
+      instSrc.buffer = chunk.instrumentalBuffer;
+      instSrc.connect(ctx.destination);
+
+      let vocalSrc: AudioBufferSourceNode | null = null;
+      if (chunk.vocalBuffer && guideGain) {
+        vocalSrc = ctx.createBufferSource();
+        vocalSrc.buffer = chunk.vocalBuffer;
+        vocalSrc.connect(guideGain);
+      }
 
       if (chunk.startSec >= baseOffset) {
-        const startWhen = baseCtxTime + (chunk.startSec - baseOffset);
-        src.start(Math.max(ctx.currentTime, startWhen), 0);
+        const startWhen = Math.max(ctx.currentTime, baseCtxTime + (chunk.startSec - baseOffset));
+        instSrc.start(startWhen, 0);
+        vocalSrc?.start(startWhen, 0);
       } else {
         const innerOffset = baseOffset - chunk.startSec;
-        src.start(ctx.currentTime, innerOffset);
+        const startNow = ctx.currentTime;
+        instSrc.start(startNow, innerOffset);
+        vocalSrc?.start(startNow, innerOffset);
       }
 
       scheduledChunkIndicesRef.current.add(chunk.index);
-      activeSourcesRef.current.push(src);
+      activeSourcesRef.current.push(instSrc);
+      if (vocalSrc) {
+        activeSourcesRef.current.push(vocalSrc);
+      }
     }
   }, [isYoutube]);
 
@@ -758,6 +943,13 @@ export function KaraokeStage({
       ctx = new AudioCtx();
     }
     audioCtxRef.current = ctx;
+    decodedAudioRef.current = null;
+
+    // GainNode dedicado da Voz Guia original (0% padrão = karaokê puro)
+    const guideGain = ctx.createGain();
+    guideGain.gain.value = guideVocalVolumeRef.current;
+    guideGain.connect(ctx.destination);
+    guideVocalGainRef.current = guideGain;
 
     // --- MODO YOUTUBE ---
     if (isYoutube && song.youtubeVideoId) {
@@ -904,13 +1096,14 @@ export function KaraokeStage({
 
         if (abortController.signal.aborted) return;
 
+        decodedAudioRef.current = decoded;
         setDurationSec(decoded.duration);
         durationRef.current = decoded.duration;
 
         let startedStage = false;
         const allFrames: PitchFrame[] = [];
 
-        const finishedChunks = await processAudioInChunks(
+        const { chunks: finishedChunks, engineUsed } = await processAudioInChunks(
           ctx,
           decoded,
           (chunk, progress) => {
@@ -939,7 +1132,7 @@ export function KaraokeStage({
             durationSec: decoded.duration,
             chunks: finishedChunks,
             referencePitchTrack: [...allFrames],
-            engineUsed: 'webaudio-center-cancel-fallback',
+            engineUsed,
             cachedAt: Date.now(),
           });
         }
@@ -947,7 +1140,7 @@ export function KaraokeStage({
         if (!abortController.signal.aborted) {
           setPrepError(
             (err as Error).message ||
-              'Não foi possível decodificar este arquivo de áudio. Tente MP3, WAV ou M4A.'
+              'Não foi possível decodificar este arquivo de áudio. Tente MP3, WAV, M4A ou OGG.'
           );
           setStagePhase('error');
         }
@@ -961,15 +1154,24 @@ export function KaraokeStage({
       isPlayingRef.current = false;
       stopScheduledAudio();
       stopMicrophone();
+      guideVocalGainRef.current?.disconnect();
+      guideVocalGainRef.current = null;
+      decodedAudioRef.current = null;
       ctx.close().catch(() => {});
       audioCtxRef.current = null;
     };
+    // Dependemos apenas da identidade do áudio/faixa para que gerar/editar a letra ao vivo não reinicie a música
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     completePerformance,
     initMicrophone,
     isYoutube,
     scheduleReadyChunks,
-    song,
+    song.key,
+    song.sourceType,
+    song.youtubeVideoId,
+    song.demoTrack,
+    song.file,
     startOrResumePlayback,
     stopMicrophone,
     stopScheduledAudio,
@@ -1069,8 +1271,8 @@ export function KaraokeStage({
   const lyricClockSec = smoothClockSec - syncState.offsetSec + lyricOffsetSec;
 
   const visualCue = useMemo(
-    () => computeKaraokeVisualCue(song.lyrics, lyricClockSec),
-    [song.lyrics, lyricClockSec]
+    () => computeKaraokeVisualCue(stageLyrics, lyricClockSec),
+    [stageLyrics, lyricClockSec]
   );
 
   // Sincroniza verso atual e progresso de cor com Android TV
@@ -1141,7 +1343,7 @@ export function KaraokeStage({
   const fillPct = Number((visualCue.fillProgress01 * 100).toFixed(1));
   const showOneTapBanner =
     isYoutube &&
-    song.lyrics.length > 0 &&
+    stageLyrics.length > 0 &&
     syncState.needsOneTapPrompt &&
     !syncState.preferVideoNativeLyrics;
 
@@ -1391,21 +1593,32 @@ export function KaraokeStage({
               <p className="text-xs text-[#64748B]">
                 Legenda do PiuKê ocultada para não duplicar a letra na tela.
               </p>
-              {song.lyrics.length > 0 && (
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {stageLyrics.length > 0 && (
+                  <Button3D
+                    type="button"
+                    variant="white"
+                    size="sm"
+                    onClick={() =>
+                      setSyncState((prev) => ({ ...prev, preferVideoNativeLyrics: false }))
+                    }
+                  >
+                    <Eye className="w-3.5 h-3.5 text-[#0099CC]" />
+                    <span>Mostrar letra do PiuKê</span>
+                  </Button3D>
+                )}
                 <Button3D
                   type="button"
                   variant="white"
                   size="sm"
-                  onClick={() =>
-                    setSyncState((prev) => ({ ...prev, preferVideoNativeLyrics: false }))
-                  }
+                  onClick={openLyricsEditorModal}
                 >
-                  <Eye className="w-3.5 h-3.5 text-[#0099CC]" />
-                  <span>Mostrar letra do PiuKê</span>
+                  <Sparkles className="w-3.5 h-3.5 text-[#D97706]" />
+                  <span>Gerar / Editar letra com IA</span>
                 </Button3D>
-              )}
+              </div>
             </div>
-          ) : song.lyrics.length > 0 ? (
+          ) : stageLyrics.length > 0 ? (
             <>
               {/* 3 pontinhos de contagem regressiva antes do próximo verso */}
               <div className="h-3.5 flex items-center justify-center gap-2">
@@ -1449,7 +1662,7 @@ export function KaraokeStage({
                 {visualCue.nextText || 'Último verso — capricha no final!'}
               </p>
 
-              {/* Ajuste fino (-0.5s / +0.5s) */}
+              {/* Ajuste fino (-0.5s / +0.5s) + Gerar / Editar letra com IA */}
               <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
                 <button
                   type="button"
@@ -1470,6 +1683,14 @@ export function KaraokeStage({
                 >
                   +0.5s
                 </button>
+                <button
+                  type="button"
+                  onClick={openLyricsEditorModal}
+                  className="min-h-[32px] px-2.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-[11px] font-bold text-[#92400E] hover:border-[#F59E0B] inline-flex items-center gap-1 active:scale-95 transition-all"
+                >
+                  <Sparkles className="w-3 h-3 text-[#D97706]" />
+                  <span>Letra IA / Editar</span>
+                </button>
                 {isYoutube && (
                   <button
                     type="button"
@@ -1483,15 +1704,57 @@ export function KaraokeStage({
               </div>
             </>
           ) : (
-            <div className="space-y-1">
-              <p className="text-sm font-extrabold text-[#0F172A]">
-                {isYoutube ? 'Acompanhe a letra pelo vídeo acima' : 'Modo Instrumental Livre'}
-              </p>
-              <p className="text-xs text-[#64748B]">
-                {isYoutube
-                  ? 'Cante acompanhando o vídeo do YouTube acima!'
-                  : 'Acompanhe pelas barras de melodia acima!'}
-              </p>
+            <div className="space-y-2.5 w-full max-w-md">
+              <div className="space-y-1">
+                <p className="text-sm font-extrabold text-[#0F172A]">
+                  {isYoutube ? 'Acompanhe a letra pelo vídeo acima' : 'Modo Instrumental Livre'}
+                </p>
+                <p className="text-xs text-[#64748B]">
+                  {stagePlainLyrics
+                    ? 'Encontramos o texto da letra sem marcação de tempo — sincronize com a IA ou edite abaixo.'
+                    : isYoutube
+                      ? 'Sem letra sincronizada no LRCLIB. Você pode cantar pelo vídeo ou gerar com IA.'
+                      : 'Sem letra sincronizada no LRCLIB. Acompanhe a melodia ou gere a letra com IA!'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button3D
+                  type="button"
+                  variant="gold"
+                  size="sm"
+                  disabled={aiGeneratingLyrics}
+                  onClick={() => handleGenerateLyricsWithAI()}
+                >
+                  {aiGeneratingLyrics ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {aiGeneratingLyrics
+                      ? 'Gerando com Gemini...'
+                      : 'Gerar letra sincronizada com IA (Gemini)'}
+                  </span>
+                </Button3D>
+
+                <Button3D
+                  type="button"
+                  variant="white"
+                  size="sm"
+                  disabled={aiGeneratingLyrics}
+                  onClick={openLyricsEditorModal}
+                >
+                  <FileEdit className="w-3.5 h-3.5 text-[#007799]" />
+                  <span>Colar / Editar minha própria letra</span>
+                </Button3D>
+              </div>
+
+              {aiLyricsError && (
+                <p className="text-[11px] font-bold text-[#DC2626] leading-snug" role="alert">
+                  {aiLyricsError}
+                </p>
+              )}
             </div>
           )}
         </section>
@@ -1733,6 +1996,41 @@ export function KaraokeStage({
               </div>
             </div>
 
+            {/* Controle Extra (Local / Demo): Voz Guia Original (0% padrão = karaokê puro) */}
+            {!isYoutube && (
+              <div className="rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-sm font-extrabold text-[#0F172A] flex items-center gap-1.5">
+                      <Music2 className="w-4 h-4 text-[#007799]" />
+                      <span>Voz guia original</span>
+                    </span>
+                    <span className="text-[11px] text-[#64748B] block">
+                      0% = karaokê puro (graves e bateria preservados) · suba para treinar a melodia
+                    </span>
+                  </div>
+                  <span className="font-mono text-sm font-extrabold text-[#007799] tabular-nums shrink-0">
+                    {Math.round(guideVocalVolume * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={Math.round(guideVocalVolume * 100)}
+                  onChange={(e) => setGuideVocalVolume(Number(e.target.value) / 100)}
+                  aria-label="Volume da voz guia original"
+                  className="w-full accent-[#00D4FF] h-2 bg-[#E2E8F0] rounded-lg cursor-pointer"
+                />
+                <div className="flex justify-between font-mono text-[11px] text-[#64748B]">
+                  <span>0% (Karaokê puro)</span>
+                  <span>50%</span>
+                  <span>100%</span>
+                </div>
+              </div>
+            )}
+
             {/* Controle 2: Calibração de atraso Bluetooth / TV */}
             <div className="rounded-3xl bg-white border-2 border-[#E2E8F0] border-b-4 p-4 space-y-3">
               <div className="flex items-center justify-between">
@@ -1759,12 +2057,37 @@ export function KaraokeStage({
               </div>
             </div>
 
+            {/* Atalho rápido para Gerar / Editar letra com IA */}
+            <div className="rounded-3xl bg-[#FFFBEB] border-2 border-[#FDE68A] p-3.5 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <span className="text-xs font-extrabold text-[#92400E] block">
+                  Letra sincronizada com IA (Gemini)
+                </span>
+                <span className="text-[11px] text-[#B45309] block">
+                  Gere, transcreva ou cole sua própria letra ao vivo.
+                </span>
+              </div>
+              <Button3D
+                type="button"
+                variant="gold"
+                size="sm"
+                onClick={() => {
+                  setShowCalibration(false);
+                  openLyricsEditorModal();
+                }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Abrir</span>
+              </Button3D>
+            </div>
+
             <div className="flex gap-3">
               <Button3D
                 type="button"
                 variant="white"
                 size="md"
                 onClick={() => {
+                  setGuideVocalVolume(0);
                   if (partyTvMode) {
                     handleMicOffsetChange(220);
                     setVoiceVolume(0.5);
@@ -1786,6 +2109,134 @@ export function KaraokeStage({
                 className="flex-1"
               >
                 Aplicar ajustes
+              </Button3D>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Colar / Editar / Gerar Letra Sincronizada com IA (Gemini Grátis) */}
+      {showLyricsModal && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0F172A]/65 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 px-safe"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Editar ou gerar letra sincronizada com IA"
+        >
+          <div className="sheet-enter w-full max-w-lg bg-[#F4F7FA] border-2 border-[#E2E8F0] rounded-t-3xl sm:rounded-3xl p-5 space-y-4 max-h-[90vh] overflow-y-auto pb-safe shadow-2xl">
+            <div className="w-10 h-1.5 bg-[#CBD5E1] rounded-full mx-auto sm:hidden" />
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-5 h-5 text-[#D97706] shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="font-display text-lg font-extrabold text-[#0F172A] truncate">
+                    Letra no Palco &amp; IA Gemini
+                  </h2>
+                  <p className="text-[11px] font-medium text-[#64748B] truncate">
+                    {song.title}
+                    {song.artist ? ` · ${song.artist}` : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLyricsModal(false)}
+                aria-label="Fechar editor de letra"
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-2xl bg-white border-2 border-[#E2E8F0] text-[#475569] hover:text-[#0F172A] shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="rounded-3xl bg-white border-2 border-[#E2E8F0] p-4 space-y-3">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="piuke-lyrics-draft"
+                  className="text-xs font-extrabold text-[#0F172A] block"
+                >
+                  Sua letra (texto simples ou formato LRC [mm:ss.xx])
+                </label>
+                <textarea
+                  id="piuke-lyrics-draft"
+                  rows={7}
+                  value={lyricsDraftText}
+                  onChange={(e) => setLyricsDraftText(e.target.value)}
+                  placeholder={
+                    '[00:12.00] Cole aqui sua letra sincronizada em LRC...\nOu cole apenas os versos (uma frase por linha) e clique em Aplicar ou Sincronizar com IA!'
+                  }
+                  className="w-full rounded-2xl bg-[#F4F7FA] border-2 border-[#E2E8F0] p-3 text-xs font-mono text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00D4FF] resize-y"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="piuke-lyrics-prompt"
+                  className="text-xs font-extrabold text-[#0F172A] block"
+                >
+                  Pedido opcional para a IA (criar ou adaptar letra)
+                </label>
+                <input
+                  id="piuke-lyrics-prompt"
+                  type="text"
+                  value={customAiPrompt}
+                  onChange={(e) => setCustomAiPrompt(e.target.value)}
+                  placeholder="Ex.: crie uma paródia divertida de aniversário para cantar neste ritmo"
+                  maxLength={400}
+                  className="w-full h-11 px-3.5 rounded-2xl bg-[#F4F7FA] border-2 border-[#E2E8F0] text-xs font-semibold text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:bg-white focus:border-[#00D4FF]"
+                />
+              </div>
+
+              <p className="text-[11px] text-[#64748B] leading-relaxed">
+                {!isYoutube && song.file
+                  ? 'Em arquivos do aparelho, a IA pode ouvir um áudio leve (8 kHz) para sincronizar os tempos reais automaticamente.'
+                  : 'No YouTube ou texto colado, a IA gera os tempos [mm:ss.xx] ajustados à duração da música.'}
+              </p>
+
+              {aiLyricsError && (
+                <div
+                  role="alert"
+                  className="rounded-2xl bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 text-xs font-bold text-[#B91C1C]"
+                >
+                  {aiLyricsError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <Button3D
+                type="button"
+                variant="white"
+                size="md"
+                disabled={aiGeneratingLyrics}
+                onClick={handleApplyPastedLyrics}
+                className="flex-1"
+              >
+                <FileEdit className="w-4 h-4 text-[#007799]" />
+                <span>Aplicar letra colada</span>
+              </Button3D>
+
+              <Button3D
+                type="button"
+                variant="gold"
+                size="md"
+                disabled={aiGeneratingLyrics}
+                onClick={() =>
+                  handleGenerateLyricsWithAI({
+                    draftText: lyricsDraftText,
+                    promptText: customAiPrompt,
+                  })
+                }
+                className="flex-1"
+              >
+                {aiGeneratingLyrics ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4" />
+                )}
+                <span>
+                  {aiGeneratingLyrics ? 'Sincronizando...' : 'Sincronizar / Gerar com IA'}
+                </span>
               </Button3D>
             </div>
           </div>

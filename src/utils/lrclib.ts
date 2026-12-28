@@ -119,9 +119,9 @@ export function enrichLyricsWithWordTimings(
   });
 }
 
-export function parseLRC(lrcText: string): LyricLine[] {
+export function parseLRC(lrcText: string, totalDurationSec?: number): LyricLine[] {
   const lines: LyricLine[] = [];
-  const regex = /\[(\d{2}):(\d{2})(?:\.(\d{2,3}))?\](.*)/;
+  const regex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)/;
   for (const raw of lrcText.split('\n')) {
     const match = raw.match(regex);
     if (!match) continue;
@@ -133,7 +133,47 @@ export function parseLRC(lrcText: string): LyricLine[] {
       lines.push({ timeSec: min * 60 + sec + ms / 1000, text });
     }
   }
-  return enrichLyricsWithWordTimings(lines);
+  return enrichLyricsWithWordTimings(lines, totalDurationSec);
+}
+
+export function formatLyricsToLRC(lines: LyricLine[]): string {
+  return lines
+    .map((line) => {
+      const clamped = Math.max(0, line.timeSec);
+      const min = Math.floor(clamped / 60);
+      const sec = Math.floor(clamped % 60);
+      const cs = Math.floor((clamped - Math.floor(clamped)) * 100);
+      return `[${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(cs).padStart(2, '0')}] ${line.text}`;
+    })
+    .join('\n');
+}
+
+/**
+ * Distribui versos em texto simples (sem timestamps) ao longo da duração da faixa
+ * para uso imediato no palco quando o cantor cola a própria letra.
+ */
+export function plainTextToSyncedLyrics(
+  plainText: string,
+  totalDurationSec = 180
+): LyricLine[] {
+  const rawLines = plainText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (!rawLines.length) return [];
+
+  const safeDur = Math.max(20, totalDurationSec || 180);
+  const introSec = Math.min(8, safeDur * 0.06);
+  const outroSec = Math.min(8, safeDur * 0.06);
+  const usableSpan = Math.max(10, safeDur - introSec - outroSec);
+  const step = usableSpan / rawLines.length;
+
+  const lines: LyricLine[] = rawLines.map((text, idx) => ({
+    timeSec: Number((introSec + idx * step).toFixed(2)),
+    text,
+  }));
+
+  return enrichLyricsWithWordTimings(lines, safeDur);
 }
 
 export function fallbackCleanFilename(filename: string): {

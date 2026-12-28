@@ -511,6 +511,12 @@ const apiUtilityLimiter = createRateLimiter({
   message: 'Limite temporário de consultas atingido. Tente novamente em instantes.',
 });
 
+const lyricsAiLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 15,
+  message: 'Muitas gerações de letra com IA em sequência. Aguarde alguns minutos.',
+});
+
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
@@ -545,11 +551,27 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '1mb' }));
-app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
-  if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
-    res.status(400).json({ error: 'Formato JSON inválido.' });
+const defaultJsonParser = express.json({ limit: '1mb' });
+const lyricsJsonParser = express.json({ limit: '15mb' });
+
+app.use((req, res, next) => {
+  if (req.path === '/api/ai/generate-lyrics') {
+    next();
     return;
+  }
+  defaultJsonParser(req, res, next);
+});
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (err && typeof err === 'object' && 'type' in err) {
+    const errType = (err as { type?: string }).type;
+    if (errType === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Formato JSON inválido.' });
+      return;
+    }
+    if (errType === 'entity.too.large') {
+      res.status(413).json({ error: 'Arquivo de áudio muito grande para transcrição (máx. ~4 min em 8 kHz).' });
+      return;
+    }
   }
   next(err);
 });
@@ -1456,6 +1478,210 @@ app.post('/api/ai/judge', requireAuth, apiUtilityLimiter, async (req, res) => {
     res.status(502).json({ error: 'Falha ao gerar comentário do jurado.' });
   }
 });
+
+const ALLOWED_LYRICS_AUDIO_MIMES = new Set([
+  'audio/wav',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/ogg',
+  'audio/webm',
+]);
+
+function extractValidLrc(rawText: string): string | null {
+  const cleaned = rawText
+    .replace(/```(?:lrc|text)?/gi, '')
+    .replace(/```/g, '')
+    .trim();
+
+  const validLines: string[] = [];
+  const lineRegex = /^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.+)$/;
+
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    const match = trimmed.match(lineRegex);
+    if (!match) continue;
+    const min = String(parseInt(match[1], 10)).padStart(2, '0');
+    const sec = String(Math.min(59, parseInt(match[2], 10))).padStart(2, '0');
+    const frac = match[3] ? match[3].slice(0, 2).padEnd(2, '0') : '00';
+    const text = match[4].trim();
+    if (text && !/^\[.*\]$/.test(text)) {
+      validLines.push(`[${min}:${sec}.${frac}] ${text}`);
+    }
+  }
+
+  return validLines.length > 0 ? validLines.join('\n') : null;
+}
+
+// --- Rota Opcional: Gerar / Transcrever / Sincronizar Letra LRC com Google Gemini Grátis ---
+app.post(
+  '/api/ai/generate-lyrics',
+  requireAuth,
+  lyricsAiLimiter,
+  lyricsJsonParser,
+  async (req, res) => {
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'A chave gratuita GEMINI_API_KEY não está configurada no servidor (Render / variáveis de ambiente). Configure para ativar a geração de letras com IA.',
+      });
+      return;
+    }
+
+    const title =
+      typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 160) : '';
+    const artist =
+      typeof req.body?.artist === 'string' ? req.body.artist.trim().slice(0, 120) : '';
+    const plainLyrics =
+      typeof req.body?.plainLyrics === 'string'
+        ? req.body.plainLyrics.trim().slice(0, 12000)
+        : '';
+    const customPrompt =
+      typeof req.body?.customPrompt === 'string'
+        ? req.body.customPrompt.trim().slice(0, 600)
+        : '';
+
+    const rawDuration = Number(req.body?.durationSec);
+    const durationSec =
+      Number.isFinite(rawDuration) && rawDuration >= 15
+        ? Math.min(1200, Math.round(rawDuration))
+        : 180;
+
+    const rawAudioBase64 =
+      typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+    const rawMimeType =
+      typeof req.body?.mimeType === 'string'
+        ? req.body.mimeType.trim().toLowerCase()
+        : 'audio/wav';
+
+    const hasAudio = rawAudioBase64.length > 0;
+    let sanitizedAudioBase64 = '';
+
+    if (hasAudio) {
+      if (!ALLOWED_LYRICS_AUDIO_MIMES.has(rawMimeType)) {
+        res.status(400).json({ error: 'Formato de áudio não suportado para transcrição.' });
+        return;
+      }
+      sanitizedAudioBase64 = rawAudioBase64
+        .replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, '')
+        .replace(/\s+/g, '');
+      if (
+        sanitizedAudioBase64.length < 100 ||
+        sanitizedAudioBase64.length > 13_500_000 ||
+        !/^[A-Za-z0-9+/=]+$/.test(sanitizedAudioBase64)
+      ) {
+        res.status(400).json({ error: 'Áudio inválido ou acima do limite para transcrição.' });
+        return;
+      }
+    }
+
+    if (!hasAudio && !plainLyrics && !customPrompt && !title) {
+      res.status(400).json({
+        error: 'Informe o áudio, o título da música, a letra ou um pedido para a IA.',
+      });
+      return;
+    }
+
+    const durMin = Math.floor(durationSec / 60);
+    const durSecRem = durationSec % 60;
+    const durationFormatted = `${String(durMin).padStart(2, '0')}:${String(durSecRem).padStart(2, '0')}`;
+
+    const systemInstruction =
+      'Você é um sincronizador profissional de karaokê LRC. Responda EXCLUSIVAMENTE com linhas no formato padrão LRC "[mm:ss.xx] texto do verso", uma linha por verso cantado, em ordem cronológica crescente, sem blocos markdown, sem explicações e sem cabeçalhos extras.';
+
+    try {
+      let rawOutput = '';
+
+      if (hasAudio) {
+        const audioPromptParts = [
+          `Ouça o áudio desta música (duração aproximada ${durationFormatted} / ${durationSec}s) e transcreva fielmente a letra cantada sincronizada em formato LRC ([mm:ss.xx] verso).`,
+          title ? `Título informado: "${title}".` : '',
+          artist ? `Artista informado: "${artist}".` : '',
+          plainLyrics
+            ? `Referência da letra (use para grafia correta, mas respeite o tempo real ouvido no áudio):\n${plainLyrics}`
+            : '',
+          customPrompt ? `Instrução adicional do cantor: ${customPrompt}` : '',
+          'Respeite introduções instrumentais, pausas e silêncios. Não invente versos fora do tempo nem passe da duração total.',
+        ].filter(Boolean);
+
+        const interaction = await ai.interactions.create({
+          model: 'gemini-2.5-flash',
+          system_instruction: systemInstruction,
+          input: [
+            {
+              type: 'audio',
+              mime_type: rawMimeType,
+              data: sanitizedAudioBase64,
+            },
+            {
+              type: 'text',
+              text: audioPromptParts.join('\n'),
+            },
+          ],
+          store: false,
+        });
+        rawOutput = interaction.output_text?.trim() || '';
+      } else {
+        const textPromptParts = [
+          `Gere uma letra sincronizada em formato LRC ([mm:ss.xx] verso) distribuída naturalmente ao longo de ${durationFormatted} (${durationSec} segundos), respeitando uma introdução instrumental inicial e o encerramento antes de ${durationFormatted}.`,
+          title ? `Música: "${title}".` : '',
+          artist ? `Artista: "${artist}".` : '',
+          plainLyrics
+            ? `Sincronize exatamente os versos abaixo em timestamps [mm:ss.xx] realistas para karaokê:\n${plainLyrics}`
+            : '',
+          customPrompt
+            ? `Pedido do usuário para criar ou adaptar a letra: ${customPrompt}`
+            : !plainLyrics
+              ? 'Crie/monte os versos no formato LRC para cantar em karaokê no idioma adequado à música informada.'
+              : '',
+        ].filter(Boolean);
+
+        const textPrompt = textPromptParts.join('\n');
+
+        try {
+          const interaction = await ai.interactions.create({
+            model: 'gemini-2.5-flash',
+            system_instruction: systemInstruction,
+            input: textPrompt,
+            store: false,
+          });
+          rawOutput = interaction.output_text?.trim() || '';
+        } catch (primaryErr) {
+          console.warn(
+            '[Gemini generate-lyrics] fallback para gemini-3.5-flash-lite:',
+            (primaryErr as Error)?.message || primaryErr
+          );
+          const fallbackInteraction = await ai.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            system_instruction: systemInstruction,
+            input: textPrompt,
+            store: false,
+          });
+          rawOutput = fallbackInteraction.output_text?.trim() || '';
+        }
+      }
+
+      const validLrc = extractValidLrc(rawOutput);
+      if (!validLrc) {
+        res.status(502).json({
+          error:
+            'A IA não retornou linhas LRC válidas desta vez. Tente novamente ou cole sua letra manualmente.',
+        });
+        return;
+      }
+
+      res.json({ lrc: validLrc, source: 'gemini' as const });
+    } catch (err) {
+      console.error('[Gemini generate-lyrics error]', err);
+      res.status(502).json({
+        error:
+          'Não foi possível gerar a letra com o Gemini agora. Tente novamente em instantes ou cole a letra manualmente.',
+      });
+    }
+  }
+);
 
 // --- Memória Coletiva de Offsets Determinísticos do YouTube (sem IA/Gemini) ---
 const SYNC_VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{5,32}$/;

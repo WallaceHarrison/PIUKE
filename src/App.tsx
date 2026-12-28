@@ -31,13 +31,18 @@ import {
   cleanSongMetadataWithGemini,
   consumeSongCredit,
   fetchBootstrapStatus,
+  generateLyricsWithGemini,
   logoutUser,
   searchYouTubeSongs,
   UserSession,
   YouTubeSearchResult,
 } from './services/apiClient';
 import { TvBridgeClient, TvConnectionStatus } from './services/tvSync';
-import { getCachedTrackCount, hasCachedTrack } from './utils/audioSeparator';
+import {
+  encodeAudioToMono8kWavBase64,
+  getCachedTrackCount,
+  hasCachedTrack,
+} from './utils/audioSeparator';
 import {
   CustomMediaSlot,
   deleteCustomMediaSlot,
@@ -50,7 +55,12 @@ import {
   loadGamificationProfile,
   recordSongPerformance,
 } from './utils/gamificationStore';
-import { enrichLyricsWithWordTimings, fetchLyricsBundle } from './utils/lrclib';
+import {
+  enrichLyricsWithWordTimings,
+  fetchLyricsBundle,
+  LyricLine,
+  parseLRC,
+} from './utils/lrclib';
 import {
   configureNativeStatusBar,
   triggerTactileFeedback,
@@ -144,6 +154,7 @@ export default function App() {
   );
 
   const [importingFile, setImportingFile] = useState(false);
+  const [autoAiLyricsOnImport, setAutoAiLyricsOnImport] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const [showPixModal, setShowPixModal] = useState(false);
@@ -328,6 +339,7 @@ export default function App() {
         youtubeVideoId: item.videoId,
         youtubeThumbnail: item.thumbnail,
         lyrics: bundle.synced,
+        plainLyrics: bundle.plainText || undefined,
         durationSec: item.durationSec || bundle.durationSec || undefined,
         lrclibDurationSec: bundle.durationSec || undefined,
       };
@@ -370,19 +382,56 @@ export default function App() {
   const handleLocalFilesSelected = async (files: FileList | null) => {
     if (!files || !files.length || !session) return;
     setImportingFile(true);
+    let aiGeneratedCount = 0;
+    let aiFailedNotice: string | null = null;
     try {
       const added: ActiveSongItem[] = [];
       for (const file of Array.from(files)) {
         const cleaned = await cleanSongMetadataWithGemini(session.token, file.name);
         const bundle = await fetchLyricsBundle(cleaned.artist, cleaned.title);
+        let syncedLyrics = bundle.synced;
+        let durationSec = bundle.durationSec;
+
+        // Opcional: gera letra sincronizada com Gemini grátis se o toggle estiver ligado e o LRCLIB não achou LRC
+        if (syncedLyrics.length === 0 && autoAiLyricsOnImport) {
+          try {
+            let audioBase64: string | undefined;
+            let mimeType: string | undefined;
+            try {
+              const encoded = await encodeAudioToMono8kWavBase64(file, 240);
+              audioBase64 = encoded.audioBase64;
+              mimeType = encoded.mimeType;
+              durationSec = durationSec || Math.round(encoded.durationSec);
+            } catch {
+              // segue em modo texto/metadados caso o navegador não decodifique antes do palco
+            }
+            const aiRes = await generateLyricsWithGemini(session.token, {
+              title: cleaned.title || file.name,
+              artist: cleaned.artist,
+              durationSec: durationSec || 180,
+              plainLyrics: bundle.plainText || undefined,
+              audioBase64,
+              mimeType,
+            });
+            const parsed = parseLRC(aiRes.lrc, durationSec);
+            if (parsed.length > 0) {
+              syncedLyrics = parsed;
+              aiGeneratedCount += 1;
+            }
+          } catch (err) {
+            aiFailedNotice = (err as Error).message || 'IA indisponível no momento.';
+          }
+        }
+
         const songItem: ActiveSongItem = {
           key: `file:${file.name}:${file.size}:${file.lastModified}`,
           title: cleaned.title || file.name,
           artist: cleaned.artist,
           sourceType: 'file',
           file,
-          lyrics: bundle.synced,
-          durationSec: bundle.durationSec,
+          lyrics: syncedLyrics,
+          plainLyrics: bundle.plainText || undefined,
+          durationSec,
           lrclibDurationSec: bundle.durationSec,
         };
         added.push(songItem);
@@ -392,17 +441,42 @@ export default function App() {
         const fresh = added.filter((s) => !existingKeys.has(s.key));
         return [...fresh, ...prev];
       });
-      showToast(
-        added.length === 1
-          ? `"${added[0].title}" adicionada (${
-              added[0].lyrics.length > 0 ? 'letra sincronizada encontrada' : 'modo instrumental'
-            }).`
-          : `${added.length} músicas adicionadas à biblioteca.`
-      );
+      if (added.length === 1) {
+        const lyricLabel =
+          added[0].lyrics.length > 0
+            ? aiGeneratedCount > 0
+              ? 'letra sincronizada via IA Gemini'
+              : 'letra sincronizada encontrada'
+            : aiFailedNotice
+              ? `modo instrumental (${aiFailedNotice})`
+              : 'modo instrumental — você pode gerar a letra com IA no palco';
+        showToast(`"${added[0].title}" pronta para karaokê (${lyricLabel}).`);
+      } else {
+        showToast(`${added.length} músicas prontas para karaokê na biblioteca.`);
+      }
     } finally {
       setImportingFile(false);
     }
   };
+
+  const handleUpdateSongLyrics = useCallback(
+    (songKey: string, lyrics: LyricLine[], plainLyrics?: string) => {
+      setActiveSong((prev) =>
+        prev && prev.key === songKey ? { ...prev, lyrics, plainLyrics } : prev
+      );
+      setLocalSongs((prev) =>
+        prev.map((item) =>
+          item.key === songKey ? { ...item, lyrics, plainLyrics } : item
+        )
+      );
+      setQueue((prev) =>
+        prev.map((item) =>
+          item.key === songKey ? { ...item, lyrics, plainLyrics } : item
+        )
+      );
+    },
+    []
+  );
 
   const addToQueue = (song: ActiveSongItem) => {
     triggerTactileFeedback('light');
@@ -484,6 +558,7 @@ export default function App() {
           tvStatus={tvStatus}
           onOpenTvModal={() => setShowTvModal(true)}
           customMedia={customMedia}
+          onUpdateSongLyrics={handleUpdateSongLyrics}
           onExit={() => {
             setCacheVersion((v) => v + 1);
             setViewMode('hub');
@@ -796,91 +871,109 @@ export default function App() {
               </div>
             </section>
 
-            {/* Músicas Locais (MP3/WAV/M4A) */}
+            {/* Destaque: Transformar Música Normal em Karaokê (MP3, WAV, M4A, OGG) */}
             <section className="space-y-3">
-              <div className="flex items-center justify-between gap-2 px-1">
-                <div>
-                  <h2 className="font-display text-base font-extrabold text-[#0F172A]">
-                    Suas músicas ({localSongs.length})
-                  </h2>
-                  <p className="text-[11px] font-medium text-[#64748B]">
-                    MP3, WAV ou M4A · Letras LRCLIB
-                  </p>
+              <GamifiedCard accent="neonBlue" className="p-4 space-y-3">
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="space-y-0.5 min-w-0">
+                    <h2 className="font-display text-base font-extrabold text-[#0F172A] leading-snug">
+                      Transformar Música em Karaokê
+                    </h2>
+                    <p className="text-[11px] font-medium text-[#475569] leading-relaxed">
+                      MP3, WAV, M4A ou OGG · Remove a voz original no seu aparelho em fatias de 15s
+                      preservando graves e bateria (com controle de Voz guia no palco).
+                    </p>
+                  </div>
+
+                  <label className="min-h-[42px] px-3.5 py-2 rounded-2xl bg-[#00D4FF] border-2 border-[#0099CC] border-b-4 text-[#0F172A] font-display font-extrabold text-xs hover:brightness-105 active:translate-y-0.5 transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0">
+                    {importingFile ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <FileAudio className="w-4 h-4" />
+                    )}
+                    <span>{importingFile ? 'Preparando...' : 'Escolher MP3'}</span>
+                    <input
+                      type="file"
+                      accept="audio/*,.mp3,.wav,.m4a,.ogg"
+                      multiple
+                      disabled={importingFile}
+                      className="sr-only"
+                      onChange={(e) => {
+                        handleLocalFilesSelected(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
                 </div>
 
-                <label className="min-h-[40px] px-3.5 py-2 rounded-2xl bg-white border-2 border-[#CBD5E1] border-b-3 text-[#0F172A] font-display font-extrabold text-xs hover:border-[#00D4FF] active:translate-y-0.5 transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
-                  <FileAudio className="w-4 h-4 text-[#D97706]" />
-                  <span>{importingFile ? 'Buscando...' : 'Importar'}</span>
+                {/* Toggle opcional: IA Gemini grátis apenas se LRCLIB não achar letra */}
+                <label className="flex items-center justify-between gap-3 rounded-2xl bg-[#F4F7FA] border border-[#E2E8F0] px-3 py-2 cursor-pointer">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Sparkles className="w-4 h-4 text-[#D97706] shrink-0" />
+                    <span className="text-[11px] font-bold text-[#0F172A] leading-tight">
+                      Gerar letra com IA (Gemini) se não achar no LRCLIB
+                    </span>
+                  </div>
                   <input
-                    type="file"
-                    accept="audio/mpeg,audio/wav,audio/mp4,audio/x-m4a,.mp3,.wav,.m4a"
-                    multiple
-                    disabled={importingFile}
-                    className="sr-only"
-                    onChange={(e) => {
-                      handleLocalFilesSelected(e.target.files);
-                      e.target.value = '';
-                    }}
+                    type="checkbox"
+                    checked={autoAiLyricsOnImport}
+                    onChange={(e) => setAutoAiLyricsOnImport(e.target.checked)}
+                    className="w-4 h-4 accent-[#0099CC] rounded cursor-pointer shrink-0"
                   />
                 </label>
-              </div>
 
-              {localSongs.length === 0 ? (
-                <div className="rounded-3xl bg-white border-2 border-dashed border-[#CBD5E1] p-5 text-center space-y-1">
-                  <p className="text-xs font-extrabold text-[#0F172A]">
-                    Nenhuma música do aparelho importada ainda.
+                {localSongs.length === 0 ? (
+                  <p className="text-[11px] text-center font-semibold text-[#64748B] pt-0.5">
+                    Suas músicas importadas ({localSongs.length}) aparecerão aqui prontas para cantar.
                   </p>
-                  <p className="text-[11px] text-[#64748B]">
-                    Toque em Importar acima para remover a voz original em fatias de 15s.
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {localSongs.map((song) => {
-                    const isCached = hasCachedTrack(song.key);
-                    return (
-                      <GamifiedCard
-                        key={song.key}
-                        className="p-3.5 flex items-center justify-between gap-3"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-sm font-extrabold text-[#0F172A] truncate">
-                            {song.title}
-                          </p>
-                          <p className="text-xs text-[#64748B] truncate">
-                            {song.artist || 'Arquivo local'} ·{' '}
-                            {song.lyrics.length > 0
-                              ? `${song.lyrics.length} versos`
-                              : 'Instrumental'}
-                            {isCached ? ' · Cache' : ''}
-                          </p>
-                          {renderSongStars(song.key)}
-                        </div>
+                ) : (
+                  <div className="space-y-2.5 pt-1">
+                    {localSongs.map((song) => {
+                      const isCached = hasCachedTrack(song.key);
+                      return (
+                        <div
+                          key={song.key}
+                          className="rounded-2xl bg-[#F8FAFC] border-2 border-[#E2E8F0] p-3 flex items-center justify-between gap-2.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-extrabold text-[#0F172A] truncate">
+                              {song.title}
+                            </p>
+                            <p className="text-xs text-[#64748B] truncate">
+                              {song.artist || 'Arquivo local'} ·{' '}
+                              {song.lyrics.length > 0
+                                ? `${song.lyrics.length} versos`
+                                : 'Instrumental · IA no palco'}
+                              {isCached ? ' · Cache' : ''}
+                            </p>
+                            {renderSongStars(song.key)}
+                          </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => addToQueue(song)}
-                            aria-label={`Adicionar ${song.title} à fila`}
-                            className="min-w-[40px] min-h-[40px] rounded-2xl bg-[#F4F7FA] border-2 border-[#CBD5E1] border-b-3 text-[#475569] flex items-center justify-center"
-                          >
-                            <Plus className="w-4 h-4" />
-                          </button>
-                          <Button3D
-                            type="button"
-                            variant="neonBlue"
-                            size="sm"
-                            onClick={() => launchSong(song)}
-                          >
-                            <Play className="w-3.5 h-3.5 fill-current" />
-                            <span>Cantar</span>
-                          </Button3D>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => addToQueue(song)}
+                              aria-label={`Adicionar ${song.title} à fila`}
+                              className="min-w-[40px] min-h-[40px] rounded-2xl bg-white border-2 border-[#CBD5E1] border-b-3 text-[#475569] flex items-center justify-center"
+                            >
+                              <Plus className="w-4 h-4" />
+                            </button>
+                            <Button3D
+                              type="button"
+                              variant="neonBlue"
+                              size="sm"
+                              onClick={() => launchSong(song)}
+                            >
+                              <Play className="w-3.5 h-3.5 fill-current" />
+                              <span>Cantar</span>
+                            </Button3D>
+                          </div>
                         </div>
-                      </GamifiedCard>
-                    );
-                  })}
-                </div>
-              )}
+                      );
+                    })}
+                  </div>
+                )}
+              </GamifiedCard>
             </section>
             </div>
           </div>

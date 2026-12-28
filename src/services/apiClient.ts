@@ -483,3 +483,39 @@ export async function resolveYouTubeUrl(
   return data;
 }
 
+export interface GenerateLyricsPayload {
+  title?: string;
+  artist?: string;
+  durationSec?: number;
+  plainLyrics?: string;
+  customPrompt?: string;
+  audioBase64?: string;
+  mimeType?: string;
+}
+
+export async function generateLyricsWithGemini(
+  token: string,
+  payload: GenerateLyricsPayload
+): Promise<{ lrc: string; source: 'gemini' }> {
+  const res = await fetch(apiUrl('/api/ai/generate-lyrics'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    lrc?: string;
+    source?: 'gemini';
+    error?: string;
+  };
+  if (!res.ok || !data.lrc) {
+    throw new Error(
+      data.error || 'Não foi possível gerar a letra sincronizada com IA agora.'
+    );
+  }
+  return { lrc: data.lrc, source: 'gemini' };
+}
+
+
