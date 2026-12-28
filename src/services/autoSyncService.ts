@@ -4,6 +4,7 @@ import { LyricLine } from '../utils/lrclib';
 export type SyncSource =
   | 'local-onnx-exact'
   | 'server-median'
+  | 'gemini-cached'
   | 'local-storage'
   | 'duration-heuristic'
   | 'needs-one-tap';
@@ -19,9 +20,10 @@ export interface AutoSyncState {
 
 export interface KaraokeVisualCue {
   activeIndex: number;
+  activeLine: LyricLine | null;
   currentText: string;
   nextText: string;
-  fillProgress01: number; // 0.0 a 1.0 para preencher a linha em amarelo ouro
+  fillProgress01: number; // 0.0 a 1.0 (compatível com ponte TV)
   countdownDots: number; // 0, 1, 2 ou 3 pontinhos antes do próximo verso entrar
 }
 
@@ -71,7 +73,7 @@ export async function resolveAutomaticSync(params: {
 
   const videoId = params.videoId;
 
-  // 1) Memória coletiva no backend (mediana de calibrações reais)
+  // 1) Memória coletiva / cache IA no backend (sempre mantém a legenda visível por padrão!)
   try {
     const res = await fetch(
       `${APP_CONFIG.API_BASE_URL}/api/sync/offset/${encodeURIComponent(videoId)}`
@@ -79,13 +81,15 @@ export async function resolveAutomaticSync(params: {
     if (res.ok) {
       const data = await res.json();
       if (data.found) {
-        writeLocalOffset(videoId, data.offsetSec, Boolean(data.preferVideoNativeLyrics));
+        const offsetSec = Number(data.offsetSec) || 0;
+        writeLocalOffset(videoId, offsetSec, false);
         return {
           videoId,
-          offsetSec: Number(data.offsetSec) || 0,
+          offsetSec,
           source: 'server-median',
           confidenceSamples: Number(data.confidenceSamples) || 1,
-          preferVideoNativeLyrics: Boolean(data.preferVideoNativeLyrics),
+          // Nunca esconde a legenda automaticamente ao abrir o vídeo — só se o cantor clicar em "Ocultar letra"
+          preferVideoNativeLyrics: false,
           needsOneTapPrompt: false,
         };
       }
@@ -102,12 +106,12 @@ export async function resolveAutomaticSync(params: {
       offsetSec: localMap[videoId].offsetSec,
       source: 'local-storage',
       confidenceSamples: 1,
-      preferVideoNativeLyrics: localMap[videoId].preferVideoNativeLyrics,
+      preferVideoNativeLyrics: false,
       needsOneTapPrompt: false,
     };
   }
 
-  // 3) Heurística determinística de duração (sem IA chutando tempo)
+  // 3) Heurística de duração (para vídeos inéditos, o palco ainda chama /api/ai/sync-youtube em segundo plano)
   if (
     params.youtubeDurationSec &&
     params.lrclibDurationSec &&
@@ -123,7 +127,7 @@ export async function resolveAutomaticSync(params: {
     };
   }
 
-  // 4) Vídeo inédito com vinheta/intro: pede 1 único toque só na 1ª vez
+  // 4) Vídeo inédito com possível intro/vinheta: IA analisa em background e botão de 1 toque fica disponível
   return {
     videoId,
     offsetSec: 0,
@@ -132,6 +136,58 @@ export async function resolveAutomaticSync(params: {
     preferVideoNativeLyrics: false,
     needsOneTapPrompt: true,
   };
+}
+
+/**
+ * Chama POST /api/ai/sync-youtube uma única vez para vídeos inéditos do YouTube.
+ * O servidor usa Gemini 2.5 Flash para detectar o segundo exato do 1º verso e salva em cache permanente.
+ */
+export async function requestAiYoutubeSync(params: {
+  videoId: string;
+  firstLyricText: string;
+  firstLyricTimeSec: number;
+  durationSec?: number;
+  token: string;
+}): Promise<AutoSyncState | null> {
+  try {
+    const res = await fetch(`${APP_CONFIG.API_BASE_URL}/api/ai/sync-youtube`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.token}`,
+      },
+      body: JSON.stringify({
+        videoId: params.videoId,
+        firstLyricText: params.firstLyricText,
+        firstLyricTimeSec: params.firstLyricTimeSec,
+        durationSec: params.durationSec || 210,
+      }),
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    if (!text.trim().startsWith('{')) return null;
+    const data = JSON.parse(text) as {
+      found?: boolean;
+      offsetSec?: number;
+      confidenceSamples?: number;
+      source?: 'cache' | 'gemini-cached' | 'unavailable';
+    };
+    if (!data.found || typeof data.offsetSec !== 'number' || !Number.isFinite(data.offsetSec)) {
+      return null;
+    }
+
+    writeLocalOffset(params.videoId, data.offsetSec, false);
+    return {
+      videoId: params.videoId,
+      offsetSec: data.offsetSec,
+      source: data.source === 'cache' ? 'server-median' : 'gemini-cached',
+      confidenceSamples: data.confidenceSamples || 1,
+      preferVideoNativeLyrics: false,
+      needsOneTapPrompt: false,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function calibrateWithOneTap(params: {
@@ -148,7 +204,7 @@ export async function calibrateWithOneTap(params: {
   );
   const preferNative = Boolean(params.hasBurnedLyrics);
 
-  writeLocalOffset(params.videoId, computedOffset, preferNative);
+  writeLocalOffset(params.videoId, computedOffset, false);
 
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -162,7 +218,7 @@ export async function calibrateWithOneTap(params: {
         videoId: params.videoId,
         trackSignature: params.trackSignature,
         offsetSec: computedOffset,
-        hasBurnedLyrics: preferNative,
+        hasBurnedLyrics: false,
       }),
     });
     if (res.ok) {
@@ -172,7 +228,7 @@ export async function calibrateWithOneTap(params: {
         offsetSec: Number(updated.offsetSec) || computedOffset,
         source: 'server-median',
         confidenceSamples: Number(updated.confidenceSamples) || 1,
-        preferVideoNativeLyrics: Boolean(updated.preferVideoNativeLyrics),
+        preferVideoNativeLyrics: preferNative,
         needsOneTapPrompt: false,
       };
     }
@@ -225,8 +281,8 @@ export class SmoothMediaClock {
 }
 
 /**
- * Mantém o efeito visual de preenchimento dourado da esquerda para a direita
- * e a contagem de 3 pontinhos usando matemática determinística sobre o LRC real.
+ * Calcula a frase ativa (com line.words para preenchimento exato palavra por palavra),
+ * o progresso geral para a ponte TV e os 3 pontinhos de contagem regressiva.
  */
 export function computeKaraokeVisualCue(
   lyrics: LyricLine[],
@@ -235,6 +291,7 @@ export function computeKaraokeVisualCue(
   if (lyrics.length === 0) {
     return {
       activeIndex: -1,
+      activeLine: null,
       currentText: '',
       nextText: '',
       fillProgress01: 0,
@@ -248,6 +305,7 @@ export function computeKaraokeVisualCue(
     const dots = remaining <= 3 ? Math.ceil(remaining) : 0;
     return {
       activeIndex: -1,
+      activeLine: null,
       currentText: lyrics[0].text,
       nextText: lyrics[1]?.text || '',
       fillProgress01: 0,
@@ -261,20 +319,25 @@ export function computeKaraokeVisualCue(
     else break;
   }
 
-  const start = lyrics[idx].timeSec;
-  const nextStart = lyrics[idx + 1]?.timeSec ?? start + 4.0;
-  const lineDuration = Math.max(0.8, Math.min(8.0, nextStart - start));
+  const activeLine = lyrics[idx];
+  const start = activeLine.timeSec;
+  const nextStart = lyrics[idx + 1]?.timeSec ?? (activeLine.endTimeSec || start + 4.0);
+  const naturalEnd = activeLine.endTimeSec && activeLine.endTimeSec > start + 0.4
+    ? activeLine.endTimeSec
+    : Math.min(nextStart, start + 7.5);
+  const lineDuration = Math.max(0.6, naturalEnd - start);
   const fillProgress01 = Math.max(0, Math.min(1, (lyricClockSec - start) / lineDuration));
 
-  // Se houver pausa instrumental longa antes do próximo verso, mostra 3 pontinhos
+  // Se houver pausa instrumental longa antes do próximo verso, mostra 3 pontinhos nos últimos 3s
   const gapToNext = nextStart - lyricClockSec;
-  const isLongPause = nextStart - start > 7.5 && fillProgress01 >= 0.99;
+  const isLongPause = nextStart - naturalEnd > 2.2 && fillProgress01 >= 0.99;
   const countdownDots =
     isLongPause && gapToNext > 0 && gapToNext <= 3 ? Math.ceil(gapToNext) : 0;
 
   return {
     activeIndex: idx,
-    currentText: lyrics[idx].text,
+    activeLine,
+    currentText: activeLine.text,
     nextText: lyrics[idx + 1]?.text || '',
     fillProgress01,
     countdownDots: Math.max(0, Math.min(3, countdownDots)),

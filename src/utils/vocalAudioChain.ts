@@ -2,30 +2,93 @@ export interface VocalChainControls {
   analyserDryForYin: AnalyserNode;
   setMonitorEnabled: (enabled: boolean) => void;
   setMicVolume: (volume01: number) => void; // 0.0 a 1.4
-  setEchoAmount: (amount01: number) => void; // 0.0 a 0.35 (limitado p/ evitar apito)
+  setEchoAmount: (amount01: number) => void; // 0.0 a 0.40 (reverb de sala + eco sutil)
   setGateThreshold: (rmsThreshold: number) => void; // 0.01 a 0.08 (0.018 padrão, 0.032 Modo TV/Festa)
   updateGateAndGetRms: (timeDomainBuffer: Float32Array<ArrayBuffer>) => number;
   getLatencyWarning: () => Promise<string | null>;
   destroy: () => void;
 }
 
+export interface VocalChainOptions {
+  initialMonitorEnabled?: boolean;
+  /** Filtro extra do navegador para ambientes muito barulhentos (padrão false para não abafar notas cantadas) */
+  noisyRoomSuppression?: boolean;
+}
+
+/**
+ * Gera em memória uma Impulse Response estéreo (~1.1s) de sala de karaokê profissional
+ * com reflexões iniciais suaves e cauda difusa filtrada em 4.2 kHz (sem aspereza metálica).
+ */
+function buildKaraokeReverbIR(audioCtx: AudioContext, durationSec = 1.1): AudioBuffer {
+  const sr = audioCtx.sampleRate;
+  const length = Math.max(1, Math.floor(sr * durationSec));
+  const buffer = audioCtx.createBuffer(2, length, sr);
+
+  // Coeficiente de filtro passa-baixa de 1 polo em ~4.2 kHz para cauda quente
+  const cutoffHz = 4200;
+  const rc = 1 / (2 * Math.PI * cutoffHz);
+  const dt = 1 / sr;
+  const alpha = dt / (rc + dt);
+
+  for (let ch = 0; ch < 2; ch++) {
+    const out = buffer.getChannelData(ch);
+    let lpState = 0;
+
+    // Pré-delay sutil (~14ms) para manter a dicção da voz na frente do instrumental
+    const preDelaySamples = Math.floor(sr * 0.014);
+    for (let i = preDelaySamples; i < length; i++) {
+      const t = (i - preDelaySamples) / Math.max(1, length - preDelaySamples);
+      // Envelope de decaimento exponencial natural de sala média/palco
+      const decay = Math.pow(1 - t, 2.75);
+      const white = Math.random() * 2 - 1;
+      lpState = lpState + alpha * (white - lpState);
+      out[i] = lpState * decay * 0.72;
+    }
+
+    // Reflexões iniciais discretas (16ms, 28ms, 41ms) ligeiramente distintas entre L e R para largura estéreo
+    const earlyMs = ch === 0 ? [16, 29, 43] : [19, 33, 47];
+    const earlyGains = [0.24, 0.16, 0.11];
+    for (let k = 0; k < earlyMs.length; k++) {
+      const idx = Math.floor((earlyMs[k] / 1000) * sr);
+      if (idx < length) {
+        out[idx] += earlyGains[k];
+      }
+    }
+  }
+
+  return buffer;
+}
+
 /**
  * Cria dois caminhos isolados para o microfone:
- * 1) Ramo SECO -> vai exclusivamente para o motor de nota YIN (sem eco/reverb, nunca conecta na saída).
- * 2) Ramo MONITOR -> passa por High-Pass 115Hz, EQ vocal suave, Noise Gate real, Limiter de teto e Eco seguro.
+ * 1) Ramo A (SECO) -> vai exclusivamente para o motor de nota YIN (sem efeitos, nunca vai ao alto-falante).
+ * 2) Ramo B (MESA DE KARAOKÊ) ->
+ *    High-Pass 85 Hz -> EQ Vocal Quente (+2 dB @ 220 Hz, +2.5 dB @ 3.2 kHz) ->
+ *    Compressor de Nivelamento (-22 dB, 3.5:1 + makeup 1.35x) ->
+ *    Expander Suave (piso 0.12, hold 220 ms) ->
+ *    Dry + Reverb de Sala (~1.1s @ 4.2 kHz) + Eco Sutil ->
+ *    Limiter Final de Segurança (-2 dB, 12:1) -> Saída.
  */
 export async function createDualVocalChain(
   audioCtx: AudioContext,
-  initialMonitorEnabled = false
+  initialMonitorEnabledOrOptions: boolean | VocalChainOptions = false
 ): Promise<VocalChainControls> {
-  // autoGainControl = false evita puxar microfonia nas pausas quando o monitor está ativo;
-  // fallback para { audio: true } garante funcionamento em celulares e tablets Android antigos.
+  const options: VocalChainOptions =
+    typeof initialMonitorEnabledOrOptions === 'boolean'
+      ? { initialMonitorEnabled: initialMonitorEnabledOrOptions, noisyRoomSuppression: false }
+      : initialMonitorEnabledOrOptions;
+
+  const initialMonitorEnabled = Boolean(options.initialMonitorEnabled);
+  const noisyRoomSuppression = Boolean(options.noisyRoomSuppression);
+
+  // noiseSuppression = false por padrão ao cantar: evita que o filtro de chamada do Android
+  // abafe ou corte notas sustentadas no meio da frase.
   let stream: MediaStream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: !initialMonitorEnabled,
-        noiseSuppression: true,
+        noiseSuppression: noisyRoomSuppression,
         autoGainControl: false,
       },
     });
@@ -42,7 +105,7 @@ export async function createDualVocalChain(
   // === RAMO A: SECO PARA O MOTOR YIN (NÃO CONECTA NA SAÍDA) ===
   const yinHighpass = audioCtx.createBiquadFilter();
   yinHighpass.type = 'highpass';
-  yinHighpass.frequency.value = 90;
+  yinHighpass.frequency.value = 85;
   yinHighpass.Q.value = 0.7;
 
   const analyserDryForYin = audioCtx.createAnalyser();
@@ -52,73 +115,111 @@ export async function createDualVocalChain(
   micSource.connect(yinHighpass);
   yinHighpass.connect(analyserDryForYin);
 
-  // === RAMO B: RETORNO AO VIVO PARA CAIXA / TV ===
+  // === RAMO B: CADEIA NATURAL DE MESA DE KARAOKÊ ===
+  // 1. High-Pass suave em 85 Hz (remove sopro/sub-grave sem tirar o corpo natural da voz)
   const monitorHighpass = audioCtx.createBiquadFilter();
   monitorHighpass.type = 'highpass';
-  monitorHighpass.frequency.value = 115; // Corta graves que disparam microfonia
+  monitorHighpass.frequency.value = 85;
   monitorHighpass.Q.value = 0.7;
+
+  // 2. EQ Vocal quente: corpo em 220 Hz (+2 dB) + clareza/presença em 3200 Hz (+2.5 dB)
+  const vocalBodyEq = audioCtx.createBiquadFilter();
+  vocalBodyEq.type = 'peaking';
+  vocalBodyEq.frequency.value = 220;
+  vocalBodyEq.Q.value = 1.0;
+  vocalBodyEq.gain.value = 2.0;
 
   const vocalPresenceEq = audioCtx.createBiquadFilter();
   vocalPresenceEq.type = 'peaking';
-  vocalPresenceEq.frequency.value = 2600;
+  vocalPresenceEq.frequency.value = 3200;
   vocalPresenceEq.Q.value = 1.2;
-  vocalPresenceEq.gain.value = 2.0; // Clareza na voz sem empurrar agudo de apito
+  vocalPresenceEq.gain.value = 2.5;
 
-  // Noise Gate real: fecha o microfone quando o cantor está em silêncio
-  const noiseGateGain = audioCtx.createGain();
-  noiseGateGain.gain.value = 0.0;
+  // 3. Compressor vocal de nivelamento (-22 dB, ratio 3.5:1) + makeupGain (1.35)
+  const levelingCompressor = audioCtx.createDynamicsCompressor();
+  levelingCompressor.threshold.value = -22;
+  levelingCompressor.knee.value = 12;
+  levelingCompressor.ratio.value = 3.5;
+  levelingCompressor.attack.value = 0.01;
+  levelingCompressor.release.value = 0.18;
 
-  // Limiter apenas de segurança de teto (ratio alto, threshold perto de 0 dB, sem boost)
-  const safetyLimiter = audioCtx.createDynamicsCompressor();
-  safetyLimiter.threshold.value = -3;
-  safetyLimiter.knee.value = 0;
-  safetyLimiter.ratio.value = 14;
-  safetyLimiter.attack.value = 0.002;
-  safetyLimiter.release.value = 0.08;
+  const makeupGain = audioCtx.createGain();
+  makeupGain.gain.value = 1.35;
 
-  // Eco estilo karaokê (slapback suave com filtro passa-baixa para não embolar)
+  // 4. Expander suave (piso 0.12 + hold 220 ms — nunca corta finais de palavras nem soa seco)
+  const EXPANDER_FLOOR = 0.12;
+  const EXPANDER_HOLD_MS = 220;
+  const expanderGain = audioCtx.createGain();
+  expanderGain.gain.value = EXPANDER_FLOOR;
+
+  // 5. Reverb de sala de karaokê (ConvolverNode com IR estéreo ~1.1s filtrada em 4.2 kHz)
+  const reverbConvolver = audioCtx.createConvolver();
+  reverbConvolver.buffer = buildKaraokeReverbIR(audioCtx, 1.1);
+
+  const reverbWetGain = audioCtx.createGain();
+  reverbWetGain.gain.value = 0.16;
+
+  // Eco sutil complementar (slapback suave filtrado em 3.2 kHz)
   const delayNode = audioCtx.createDelay(0.5);
   delayNode.delayTime.value = 0.145;
 
   const delayFeedback = audioCtx.createGain();
-  delayFeedback.gain.value = 0.18;
+  delayFeedback.gain.value = 0.16;
 
   const delayToneFilter = audioCtx.createBiquadFilter();
   delayToneFilter.type = 'lowpass';
-  delayToneFilter.frequency.value = 3000;
+  delayToneFilter.frequency.value = 3200;
 
   const echoWetGain = audioCtx.createGain();
-  echoWetGain.gain.value = 0.15;
+  echoWetGain.gain.value = 0.08;
 
   const dryMonitorGain = audioCtx.createGain();
-  dryMonitorGain.gain.value = 0.9;
+  dryMonitorGain.gain.value = 0.92;
+
+  // 6. Limiter final de segurança de teto (threshold -2 dB, ratio 12:1) evita qualquer clipagem
+  const safetyLimiter = audioCtx.createDynamicsCompressor();
+  safetyLimiter.threshold.value = -2;
+  safetyLimiter.knee.value = 0;
+  safetyLimiter.ratio.value = 12;
+  safetyLimiter.attack.value = 0.002;
+  safetyLimiter.release.value = 0.08;
 
   const masterMonitorGain = audioCtx.createGain();
   masterMonitorGain.gain.value = initialMonitorEnabled ? 0.85 : 0.0;
 
-  // Ligações do Ramo B
+  // Ligações em série do Ramo B
   micSource.connect(monitorHighpass);
-  monitorHighpass.connect(vocalPresenceEq);
-  vocalPresenceEq.connect(noiseGateGain);
-  noiseGateGain.connect(safetyLimiter);
+  monitorHighpass.connect(vocalBodyEq);
+  vocalBodyEq.connect(vocalPresenceEq);
+  vocalPresenceEq.connect(levelingCompressor);
+  levelingCompressor.connect(makeupGain);
+  makeupGain.connect(expanderGain);
 
-  // Sinal direto limpo
-  safetyLimiter.connect(dryMonitorGain);
-  dryMonitorGain.connect(masterMonitorGain);
+  // Ramo Dry (voz principal nivelada e presente)
+  expanderGain.connect(dryMonitorGain);
+  dryMonitorGain.connect(safetyLimiter);
 
-  // Malha de eco suave (feedback filtrado em 3 kHz)
-  safetyLimiter.connect(delayNode);
+  // Ramo Reverb de Sala (cola a voz no instrumental)
+  expanderGain.connect(reverbConvolver);
+  reverbConvolver.connect(reverbWetGain);
+  reverbWetGain.connect(safetyLimiter);
+
+  // Ramo Eco Sutil (slapback controlado)
+  expanderGain.connect(delayNode);
   delayNode.connect(delayToneFilter);
   delayToneFilter.connect(delayFeedback);
   delayFeedback.connect(delayNode);
   delayToneFilter.connect(echoWetGain);
-  echoWetGain.connect(masterMonitorGain);
+  echoWetGain.connect(safetyLimiter);
 
+  // Saída final limitada
+  safetyLimiter.connect(masterMonitorGain);
   masterMonitorGain.connect(audioCtx.destination);
 
   let monitorEnabled = initialMonitorEnabled;
   let userVolume = 0.85;
   let gateThreshold = 0.018;
+  let lastVoiceDetectedMs = 0;
 
   function applyMasterGain() {
     const target = monitorEnabled ? userVolume : 0.0;
@@ -136,15 +237,19 @@ export async function createDualVocalChain(
       applyMasterGain();
     },
     setEchoAmount(amount01: number) {
-      const safeEcho = Math.max(0, Math.min(0.35, amount01));
-      echoWetGain.gain.setTargetAtTime(safeEcho, audioCtx.currentTime, 0.02);
+      const safeAmount = Math.max(0, Math.min(0.4, amount01));
+      // Equilibra reverb de sala (mais natural) + eco sutil complementar
+      const targetReverb = safeAmount * 0.9;
+      const targetEcho = safeAmount * 0.38;
+      reverbWetGain.gain.setTargetAtTime(targetReverb, audioCtx.currentTime, 0.025);
+      echoWetGain.gain.setTargetAtTime(targetEcho, audioCtx.currentTime, 0.025);
     },
     setGateThreshold(threshold: number) {
       gateThreshold = Math.max(0.01, Math.min(0.08, threshold));
     },
     /**
-     * Deve ser chamado no loop de áudio/animação:
-     * abre o Noise Gate só quando há voz real, reduzindo vazamento e microfonia nas pausas.
+     * Expander suave com hold time de 220 ms e piso mínimo 0.12:
+     * evita cortar o final das notas/palavras e reduz vazamento nas pausas sem cortes secos.
      */
     updateGateAndGetRms(buffer: Float32Array<ArrayBuffer>): number {
       analyserDryForYin.getFloatTimeDomainData(buffer);
@@ -152,9 +257,15 @@ export async function createDualVocalChain(
       for (let i = 0; i < buffer.length; i++) sum += buffer[i] * buffer[i];
       const rms = Math.sqrt(sum / buffer.length);
 
-      const gateOpen = rms > gateThreshold ? 1.0 : 0.0;
-      const smoothing = gateOpen > 0.5 ? 0.01 : 0.09; // Abre rápido, fecha suave
-      noiseGateGain.gain.setTargetAtTime(gateOpen, audioCtx.currentTime, smoothing);
+      const now = performance.now();
+      if (rms > gateThreshold) {
+        lastVoiceDetectedMs = now;
+      }
+
+      const holdActive = now - lastVoiceDetectedMs < EXPANDER_HOLD_MS;
+      const targetGain = holdActive ? 1.0 : EXPANDER_FLOOR;
+      const smoothing = holdActive ? 0.012 : 0.095;
+      expanderGain.gain.setTargetAtTime(targetGain, audioCtx.currentTime, smoothing);
       return rms;
     },
     /**
@@ -190,14 +301,19 @@ export async function createDualVocalChain(
         yinHighpass,
         analyserDryForYin,
         monitorHighpass,
+        vocalBodyEq,
         vocalPresenceEq,
-        noiseGateGain,
-        safetyLimiter,
+        levelingCompressor,
+        makeupGain,
+        expanderGain,
+        reverbConvolver,
+        reverbWetGain,
         delayNode,
         delayFeedback,
         delayToneFilter,
         echoWetGain,
         dryMonitorGain,
+        safetyLimiter,
         masterMonitorGain,
       ];
       for (const n of nodes) {

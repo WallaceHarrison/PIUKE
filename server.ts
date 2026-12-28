@@ -1824,6 +1824,165 @@ app.get('/api/sync/offset/:videoId', (req, res) => {
   res.json(buildOffsetSummary(videoId));
 });
 
+// Evita chamadas duplicadas simultâneas ao Gemini para o mesmo vídeo inédito
+const inFlightAiYoutubeSync = new Map<
+  string,
+  Promise<{ found: boolean; offsetSec: number; source: 'cache' | 'gemini-cached' | 'unavailable'; confidence?: number }>
+>();
+
+// --- Sincronia Automática com Gemini 2.5 Flash em Cache (1 única chamada por vídeo do YouTube) ---
+app.post('/api/ai/sync-youtube', requireAuth, lyricsAiLimiter, async (req: AuthenticatedRequest, res) => {
+  const videoId = typeof req.body?.videoId === 'string' ? req.body.videoId.trim() : '';
+  if (!SYNC_VIDEO_ID_REGEX.test(videoId)) {
+    res.status(400).json({ error: 'Identificador de vídeo do YouTube inválido.' });
+    return;
+  }
+
+  const firstLyricText =
+    typeof req.body?.firstLyricText === 'string'
+      ? req.body.firstLyricText.trim().slice(0, 200)
+      : '';
+  const rawFirstTime = Number(req.body?.firstLyricTimeSec);
+  const firstLyricTimeSec =
+    Number.isFinite(rawFirstTime) && rawFirstTime >= 0
+      ? Math.min(600, rawFirstTime)
+      : 0;
+  const rawDuration = Number(req.body?.durationSec);
+  const durationSec =
+    Number.isFinite(rawDuration) && rawDuration >= 15
+      ? Math.min(1200, Math.round(rawDuration))
+      : 210;
+
+  // 1) Cache instantâneo no banco (0 ms, sem gastar cota do Gemini)
+  const existingSummary = buildOffsetSummary(videoId);
+  if (existingSummary.found) {
+    res.json({
+      found: true,
+      videoId,
+      offsetSec: existingSummary.offsetSec,
+      confidenceSamples: existingSummary.confidenceSamples,
+      source: 'cache' as const,
+    });
+    return;
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    res.json({
+      found: false,
+      videoId,
+      offsetSec: 0,
+      source: 'unavailable' as const,
+    });
+    return;
+  }
+
+  let pending = inFlightAiYoutubeSync.get(videoId);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const youtubeUrl = `https://www.youtube.com/watch?v=${videoId}`;
+        const interaction = await ai.interactions.create({
+          model: 'gemini-2.5-flash',
+          input: [
+            {
+              type: 'video',
+              uri: youtubeUrl,
+            },
+            {
+              type: 'text',
+              text: [
+                `Analise este vídeo do YouTube (${youtubeUrl}, duração aproximada ${durationSec}s).`,
+                firstLyricText
+                  ? `Identifique o segundo exato (número decimal em segundos desde 0.0 do vídeo) em que a primeira frase da letra "${firstLyricText}" começa a ser cantada ou destacada para cantar.`
+                  : 'Identifique o segundo exato (número decimal em segundos desde 0.0 do vídeo) em que o primeiro verso cantado começa.',
+                'Conte incluindo qualquer vinheta ou introdução do vídeo a partir de 0.0.',
+                'Responda exclusivamente em JSON válido.',
+              ].join('\n'),
+            },
+          ],
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                vocalStartSec: {
+                  type: 'number',
+                  description: 'Segundo exato no vídeo (desde 0.0) em que o primeiro verso começa.',
+                },
+                confidence: {
+                  type: 'number',
+                  description: 'Grau de confiança entre 0.0 e 1.0.',
+                },
+              },
+              required: ['vocalStartSec', 'confidence'],
+            },
+          },
+        });
+
+        const rawText = interaction.output_text?.trim() || '';
+        if (!rawText) {
+          return { found: false, offsetSec: 0, source: 'unavailable' as const };
+        }
+        const parsed = JSON.parse(rawText) as {
+          vocalStartSec?: number;
+          confidence?: number;
+        };
+        const vocalStartSec = Number(parsed.vocalStartSec);
+        const confidence = Number(parsed.confidence ?? 0);
+
+        if (
+          !Number.isFinite(vocalStartSec) ||
+          vocalStartSec < 0 ||
+          vocalStartSec > Math.min(durationSec, 300) ||
+          !Number.isFinite(confidence) ||
+          confidence < 0.35
+        ) {
+          return { found: false, offsetSec: 0, source: 'unavailable' as const };
+        }
+
+        const rawOffset = vocalStartSec - firstLyricTimeSec;
+        const offsetSec = Number(Math.max(-20, Math.min(90, rawOffset)).toFixed(2));
+
+        // Salva no banco para nunca mais precisar chamar o Gemini neste vídeo
+        if (!db.youtubeOffsetVotes[videoId]) {
+          db.youtubeOffsetVotes[videoId] = [];
+        }
+        db.youtubeOffsetVotes[videoId].push({
+          trackSignature: firstLyricText.slice(0, 80) || videoId,
+          offsetSec,
+          hasBurnedLyrics: false,
+          username: 'gemini-auto-sync',
+          createdAt: new Date().toISOString(),
+        });
+        saveDb(db);
+
+        return {
+          found: true,
+          offsetSec,
+          confidence,
+          source: 'gemini-cached' as const,
+        };
+      } catch (err) {
+        console.warn('[Gemini sync-youtube fallback]', (err as Error)?.message || err);
+        return { found: false, offsetSec: 0, source: 'unavailable' as const };
+      } finally {
+        inFlightAiYoutubeSync.delete(videoId);
+      }
+    })();
+    inFlightAiYoutubeSync.set(videoId, pending);
+  }
+
+  const result = await pending;
+  res.json({
+    ...result,
+    videoId,
+    confidenceSamples: result.found ? 1 : 0,
+  });
+});
+
 app.post('/api/sync/offset', requireAuth, apiUtilityLimiter, (req: AuthenticatedRequest, res) => {
   const videoId = typeof req.body?.videoId === 'string' ? req.body.videoId.trim() : '';
   const trackSignature =
