@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Eye,
@@ -86,7 +86,7 @@ function findDisplayLineIndex(lyrics: LyricLine[], lyricTimeSec: number): {
  * - Clique em qualquer verso faz seek imediato no player para aquela frase
  * - Barra compacta de ajuste (-0.5s, 0.0s, +0.5s), botão 1 Toque, badge syncWarning e Modo Foco na Letra
  */
-export function KaraokeLyricsView({
+export const KaraokeLyricsView = memo(function KaraokeLyricsView({
   lyrics,
   plainLyrics,
   isYoutube,
@@ -492,4 +492,4 @@ export function KaraokeLyricsView({
       </div>
     </section>
   );
-}
+});

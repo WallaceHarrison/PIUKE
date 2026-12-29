@@ -538,6 +538,10 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
 
   let sessionSongs = sessionSongsByUser.get(user.username);
   if (!sessionSongs) {
+    if (sessionSongsByUser.size >= 2000) {
+      const oldestKey = sessionSongsByUser.keys().next().value;
+      if (oldestKey) sessionSongsByUser.delete(oldestKey);
+    }
     sessionSongs = new Set<string>();
     sessionSongsByUser.set(user.username, sessionSongs);
   }
@@ -619,6 +623,12 @@ const lyricsAiLimiter = createRateLimiter({
   windowMs: 10 * 60 * 1000,
   max: 15,
   message: 'Muitas gerações de letra com IA em sequência. Aguarde alguns minutos.',
+});
+
+const pixWebhookLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 120,
+  message: 'Limite temporário de notificações webhook atingido.',
 });
 
 const app = express();
@@ -1293,7 +1303,7 @@ app.post('/api/pix/simulate-approve', requireAuth, (req: AuthenticatedRequest, r
 });
 
 // Webhook Mercado Pago direto
-app.post('/api/pix/webhook', async (req, res) => {
+app.post('/api/pix/webhook', pixWebhookLimiter, async (req, res) => {
   const paymentId = String(
     req.body?.data?.id || req.query?.['data.id'] || req.query?.id || req.body?.chargeId || ''
   ).trim();
@@ -1308,9 +1318,12 @@ app.post('/api/pix/webhook', async (req, res) => {
   let mpCurrency = 'BRL';
 
   if (MP_ACCESS_TOKEN && /^\d+$/.test(paymentId)) {
+    const mpController = new AbortController();
+    const mpTimeout = setTimeout(() => mpController.abort(), 10_000);
     try {
       const mpCheck = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
         headers: { Authorization: `Bearer ${MP_ACCESS_TOKEN}` },
+        signal: mpController.signal,
       });
       if (mpCheck.ok) {
         const data = (await mpCheck.json()) as {
@@ -1328,6 +1341,8 @@ app.post('/api/pix/webhook', async (req, res) => {
       }
     } catch {
       approved = false;
+    } finally {
+      clearTimeout(mpTimeout);
     }
   } else if (
     PIX_WEBHOOK_SECRET &&
@@ -2369,6 +2384,580 @@ app.post('/api/youtube/resolve', requireAuth, apiUtilityLimiter, async (req, res
 });
 
 // =========================================================================
+// BLOCO A — LEGENDA REAL DO VÍDEO DO YOUTUBE (json3) + REVISÃO GEMINI
+// =========================================================================
+
+interface CaptionWord {
+  text: string;
+  startSec: number;
+  endSec: number;
+}
+
+interface CaptionLine {
+  timeSec: number;
+  endTimeSec: number;
+  text: string;
+  words?: CaptionWord[];
+}
+
+interface CachedYouTubeCaptionsResult {
+  lines: CaptionLine[];
+  plainText: string;
+  polished: boolean;
+  cachedAt: number;
+}
+
+const youtubeCaptionCache = new Map<string, CachedYouTubeCaptionsResult>();
+const inFlightYouTubeCaptions = new Map<
+  string,
+  Promise<
+    | ({ found: true; source: 'youtube-captions-gemini' | 'youtube-captions' } & CachedYouTubeCaptionsResult)
+    | { found: false; reason: string }
+  >
+>();
+
+function extractBalancedJsonObject(source: string, markers: string[]): unknown | null {
+  for (const marker of markers) {
+    const startIdx = source.indexOf(marker);
+    if (startIdx === -1) continue;
+    const jsonStart = source.indexOf('{', startIdx + marker.length);
+    if (jsonStart === -1) continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = jsonStart; i < source.length; i++) {
+      const ch = source[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+      } else {
+        if (ch === '"') inString = true;
+        else if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            try {
+              return JSON.parse(source.slice(jsonStart, i + 1));
+            } catch {
+              return null;
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isNoiseCaption(text: string): boolean {
+  const clean = text.trim().toLowerCase();
+  if (!clean) return true;
+  if (/^[\[\(]?\s*(m[uú]sica|music|aplausos|applause|risos|laughter|♪+|♫+)\s*[\]\)]?$/i.test(clean)) {
+    return true;
+  }
+  return clean.replace(/[^a-zà-ÿ0-9]/gi, '').length < 2;
+}
+
+async function fetchRawYouTubeCaptionsJson3(
+  videoId: string
+): Promise<{ lines: CaptionLine[]; isManualPortuguese: boolean } | null> {
+  if (!YOUTUBE_ID_REGEX.test(videoId)) return null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 9000);
+  try {
+    const watchResp = await fetch(`https://www.youtube.com/watch?v=${videoId}&hl=pt`, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+      },
+    });
+    if (!watchResp.ok) return null;
+    const html = await watchResp.text();
+    const playerResp = extractBalancedJsonObject(html, [
+      'var ytInitialPlayerResponse = ',
+      'window["ytInitialPlayerResponse"] = ',
+      'ytInitialPlayerResponse = ',
+    ]) as {
+      captions?: {
+        playerCaptionsTracklistRenderer?: {
+          captionTracks?: Array<{
+            baseUrl?: string;
+            languageCode?: string;
+            kind?: string;
+          }>;
+        };
+      };
+    } | null;
+
+    const tracks = playerResp?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+    if (!tracks.length) return null;
+
+    // Prioridade: legenda manual pt -> automática pt -> manual outro idioma -> primeira disponível
+    const pickTrack =
+      tracks.find((t) => /^pt/i.test(t.languageCode || '') && t.kind !== 'asr') ||
+      tracks.find((t) => /^pt/i.test(t.languageCode || '')) ||
+      tracks.find((t) => t.kind !== 'asr') ||
+      tracks[0];
+
+    if (!pickTrack?.baseUrl) return null;
+    const trackUrl = new URL(pickTrack.baseUrl);
+    if (
+      trackUrl.protocol !== 'https:' ||
+      !/(\.|^)youtube\.com$/i.test(trackUrl.hostname) ||
+      isPrivateOrLocalHostname(trackUrl.hostname)
+    ) {
+      return null;
+    }
+    trackUrl.searchParams.set('fmt', 'json3');
+
+    const capResp = await fetch(trackUrl.toString(), { signal: controller.signal });
+    if (!capResp.ok) return null;
+
+    const capJson = (await capResp.json()) as {
+      events?: Array<{
+        tStartMs?: number;
+        dDurationMs?: number;
+        segs?: Array<{ utf8?: string; tOffsetMs?: number }>;
+      }>;
+    };
+
+    const lines: CaptionLine[] = [];
+    for (const ev of capJson.events || []) {
+      if (typeof ev.tStartMs !== 'number' || !Array.isArray(ev.segs)) continue;
+      const startSec = ev.tStartMs / 1000;
+      const durSec =
+        typeof ev.dDurationMs === 'number' && ev.dDurationMs > 0 ? ev.dDurationMs / 1000 : 2.8;
+      const lineEndSec = startSec + durSec;
+
+      const rawWords: Array<{ text: string; startSec: number }> = [];
+      for (const seg of ev.segs) {
+        const piece = String(seg.utf8 || '').replace(/\r?\n/g, ' ').trim();
+        if (!piece) continue;
+        const segStart = startSec + (typeof seg.tOffsetMs === 'number' ? seg.tOffsetMs / 1000 : 0);
+        for (const token of piece.split(/\s+/)) {
+          if (token) rawWords.push({ text: token, startSec: segStart });
+        }
+      }
+
+      const fullText = rawWords.map((w) => w.text).join(' ').replace(/\s+/g, ' ').trim();
+      if (isNoiseCaption(fullText)) continue;
+
+      const words: CaptionWord[] = rawWords.map((w, idx) => {
+        const nextStart = rawWords[idx + 1]?.startSec;
+        const endSec =
+          typeof nextStart === 'number' && nextStart > w.startSec
+            ? Math.min(lineEndSec, nextStart)
+            : Math.min(lineEndSec, w.startSec + 0.4);
+        return {
+          text: w.text,
+          startSec: Number(w.startSec.toFixed(3)),
+          endSec: Number(Math.max(w.startSec + 0.05, endSec).toFixed(3)),
+        };
+      });
+
+      lines.push({
+        timeSec: Number(startSec.toFixed(3)),
+        endTimeSec: Number(lineEndSec.toFixed(3)),
+        text: fullText,
+        words: words.length > 0 ? words : undefined,
+      });
+    }
+
+    return lines.length >= 5
+      ? {
+          lines,
+          isManualPortuguese:
+            /^pt/i.test(pickTrack.languageCode || '') && pickTrack.kind !== 'asr',
+        }
+      : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+app.post('/api/youtube/captions-sync', requireAuth, lyricsAiLimiter, async (req, res) => {
+  const videoId = typeof req.body?.videoId === 'string' ? req.body.videoId.trim() : '';
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+  const artist = typeof req.body?.artist === 'string' ? req.body.artist.trim().slice(0, 100) : '';
+  const plainLyricsRef =
+    typeof req.body?.plainLyrics === 'string' ? req.body.plainLyrics.trim().slice(0, 10000) : '';
+
+  if (!YOUTUBE_ID_REGEX.test(videoId)) {
+    res.status(400).json({ error: 'videoId do YouTube inválido.' });
+    return;
+  }
+
+  const cached = youtubeCaptionCache.get(videoId);
+  if (cached && Date.now() - cached.cachedAt < 24 * 60 * 60 * 1000) {
+    res.json({
+      found: true,
+      source: cached.polished ? 'youtube-captions-gemini' : 'youtube-captions',
+      ...cached,
+    });
+    return;
+  }
+
+  // In-flight lock: deduplica chamadas simultâneas para o mesmo videoId sem gastar cota dupla do Gemini
+  let pending = inFlightYouTubeCaptions.get(videoId);
+  if (!pending) {
+    pending = (async () => {
+      const extracted = await fetchRawYouTubeCaptionsJson3(videoId);
+      if (!extracted) {
+        return {
+          found: false as const,
+          reason: 'Este vídeo do YouTube não possui faixa de legendas cantadas.',
+        };
+      }
+
+      const { lines: rawLines, isManualPortuguese } = extracted;
+      let finalLines = rawLines;
+      let polished = false;
+      const ai = getGeminiClient();
+
+      // Economia inteligente de IA: legenda manual em português sem referência extra já vem limpa
+      const skipAiForCleanManualPt = isManualPortuguese && rawLines.length >= 8 && !plainLyricsRef;
+
+      if (ai && !skipAiForCleanManualPt) {
+        try {
+          const compactInput = rawLines.map((l, idx) => ({ i: idx, t: l.timeSec, text: l.text }));
+          const interaction = await ai.interactions.create({
+            model: GEMINI_MODEL,
+            system_instruction:
+              'Você é um revisor de legendas de karaokê. Corrija ortografia, acentuação, nomes próprios e erros de transcrição automática do YouTube. REGRA ABSOLUTA: devolva EXATAMENTE os mesmos índices "i" sem alterar nem inventar horários.',
+            input: [
+              title ? `Música: "${title}"` : '',
+              artist ? `Artista: "${artist}"` : '',
+              plainLyricsRef
+                ? `Letra oficial de referência (use para corrigir palavras mal ouvidas):\n${plainLyricsRef}`
+                : '',
+              `Legendas cronometradas extraídas do vídeo real (JSON):\n${JSON.stringify(compactInput)}`,
+            ]
+              .filter(Boolean)
+              .join('\n\n'),
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  items: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        i: { type: 'number' },
+                        text: { type: 'string' },
+                      },
+                      required: ['i', 'text'],
+                    },
+                  },
+                },
+                required: ['items'],
+              },
+            },
+          });
+
+          const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+            items?: Array<{ i: number; text: string }>;
+          };
+          if (Array.isArray(parsed.items) && parsed.items.length > 0) {
+            const textByIndex = new Map<number, string>();
+            for (const it of parsed.items) {
+              if (typeof it.i === 'number' && typeof it.text === 'string' && it.text.trim()) {
+                textByIndex.set(it.i, it.text.trim());
+              }
+            }
+            finalLines = rawLines.map((line, idx) => {
+              const corrected = textByIndex.get(idx);
+              if (!corrected || corrected === line.text) return line;
+              return {
+                timeSec: line.timeSec,
+                endTimeSec: line.endTimeSec,
+                text: corrected,
+              };
+            });
+            polished = true;
+          }
+        } catch (err) {
+          console.warn('[YouTube captions Gemini polish fallback]', (err as Error)?.message || err);
+        }
+      }
+
+      const result: CachedYouTubeCaptionsResult = {
+        lines: finalLines,
+        plainText: finalLines.map((l) => l.text).join('\n'),
+        polished,
+        cachedAt: Date.now(),
+      };
+      if (youtubeCaptionCache.size >= 500) {
+        const oldestKey = youtubeCaptionCache.keys().next().value;
+        if (oldestKey) youtubeCaptionCache.delete(oldestKey);
+      }
+      youtubeCaptionCache.set(videoId, result);
+      return {
+        found: true as const,
+        source: (polished ? 'youtube-captions-gemini' : 'youtube-captions') as
+          | 'youtube-captions-gemini'
+          | 'youtube-captions',
+        ...result,
+      };
+    })();
+
+    inFlightYouTubeCaptions.set(videoId, pending);
+    pending.finally(() => {
+      if (inFlightYouTubeCaptions.get(videoId) === pending) {
+        inFlightYouTubeCaptions.delete(videoId);
+      }
+    });
+  }
+
+  const payload = await pending;
+  res.json(payload);
+});
+
+// =========================================================================
+// BLOCO B — SALAS DE TELÃO TV / PROJETOR (SSE + Sinalização WebRTC)
+// =========================================================================
+
+interface TvRoomRecord {
+  code: string;
+  hostUsername: string;
+  lastActivityAt: number;
+  hostClients: Set<Response>;
+  tvClients: Set<Response>;
+}
+
+const tvRooms = new Map<string, TvRoomRecord>();
+const TV_CODE_REGEX = /^\d{4}$/;
+const TV_ROOM_TTL_MS = 6 * 60 * 60 * 1000;
+const TV_ALLOWED_SIGNAL_TYPES = new Set([
+  'LOAD_TRACK',
+  'STATE',
+  'SEEK',
+  'LYRIC',
+  'SCORE_LIVE',
+  'SCORE_FINAL',
+  'TV_MODE',
+  'TV_MIXER',
+  'TV_TIME',
+  'PING',
+  'RTC_OFFER',
+  'RTC_ANSWER',
+  'RTC_ICE',
+  'RTC_STOP',
+]);
+
+const tvSignalLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 600,
+  message: 'Limite temporário de sinalização da TV excedido. Aguarde alguns segundos.',
+});
+
+function cleanupExpiredTvRooms(): void {
+  const now = Date.now();
+  for (const [code, room] of tvRooms.entries()) {
+    if (
+      now - room.lastActivityAt > TV_ROOM_TTL_MS &&
+      room.hostClients.size === 0 &&
+      room.tvClients.size === 0
+    ) {
+      tvRooms.delete(code);
+    }
+  }
+}
+
+setInterval(cleanupExpiredTvRooms, 30 * 60 * 1000).unref();
+
+function sendSsePayload(clients: Set<Response>, payload: Record<string, unknown>): void {
+  const serialized = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const client of clients) {
+    try {
+      client.write(serialized);
+    } catch {
+      clients.delete(client);
+    }
+  }
+}
+
+app.post('/api/tv/room', requireAuth, apiUtilityLimiter, (req: AuthenticatedRequest, res) => {
+  cleanupExpiredTvRooms();
+  const hostUsername = req.authUser!.username;
+
+  for (const room of tvRooms.values()) {
+    if (room.hostUsername === hostUsername) {
+      room.lastActivityAt = Date.now();
+      res.json({
+        code: room.code,
+        tvConnected: room.tvClients.size > 0,
+      });
+      return;
+    }
+  }
+
+  let code = String(crypto.randomInt(1000, 10000));
+  let attempts = 0;
+  while (tvRooms.has(code) && attempts < 20) {
+    code = String(crypto.randomInt(1000, 10000));
+    attempts++;
+  }
+
+  const room: TvRoomRecord = {
+    code,
+    hostUsername,
+    lastActivityAt: Date.now(),
+    hostClients: new Set(),
+    tvClients: new Set(),
+  };
+  tvRooms.set(code, room);
+  res.status(201).json({ code, tvConnected: false });
+});
+
+app.get('/api/tv/:code/events', (req, res) => {
+  const code = String(req.params.code || '').trim();
+  const role = req.query?.role === 'host' ? 'host' : 'tv';
+  if (!TV_CODE_REGEX.test(code)) {
+    res.status(400).json({ error: 'Código de TV inválido (use 4 dígitos).' });
+    return;
+  }
+  const room = tvRooms.get(code);
+  if (!room) {
+    res.status(404).json({ error: 'Sala de TV não encontrada ou expirada.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  room.lastActivityAt = Date.now();
+  const bucket = role === 'host' ? room.hostClients : room.tvClients;
+  bucket.add(res);
+
+  res.write(
+    `data: ${JSON.stringify({
+      type: 'CONNECTED',
+      timestampMs: Date.now(),
+      data: { code, role, tvConnected: room.tvClients.size > 0 },
+    })}\n\n`
+  );
+
+  if (role === 'tv') {
+    sendSsePayload(room.hostClients, {
+      type: 'TV_JOINED',
+      timestampMs: Date.now(),
+      data: { code },
+    });
+  }
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      clearInterval(keepAlive);
+    }
+  }, 20_000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    bucket.delete(res);
+    room.lastActivityAt = Date.now();
+    if (role === 'tv' && room.tvClients.size === 0) {
+      sendSsePayload(room.hostClients, {
+        type: 'TV_LEFT',
+        timestampMs: Date.now(),
+        data: { code },
+      });
+    }
+  });
+});
+
+const TV_ALLOWED_FROM_TV_TYPES = new Set(['TV_TIME', 'RTC_ANSWER', 'RTC_ICE', 'PING']);
+
+app.post('/api/tv/:code/signal', tvSignalLimiter, (req, res) => {
+  const code = String(req.params.code || '').trim();
+  if (!TV_CODE_REGEX.test(code)) {
+    res.status(400).json({ error: 'Código de TV inválido.' });
+    return;
+  }
+  const room = tvRooms.get(code);
+  if (!room) {
+    res.status(404).json({ error: 'Sala de TV não encontrada.' });
+    return;
+  }
+
+  const from = req.body?.from === 'tv' ? 'tv' : 'host';
+  const type = typeof req.body?.type === 'string' ? req.body.type.trim().slice(0, 32) : '';
+  if (!TV_ALLOWED_SIGNAL_TYPES.has(type)) {
+    res.status(400).json({ error: 'Tipo de sinal inválido.' });
+    return;
+  }
+
+  if (from === 'host') {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Autenticação do anfitrião obrigatória para controlar a sala de TV.' });
+      return;
+    }
+    const token = authHeader.slice(7).trim();
+    const payload = verifySessionToken(token);
+    if (!payload) {
+      res.status(401).json({ error: 'Sessão do anfitrião inválida ou expirada.' });
+      return;
+    }
+    const user =
+      payload.r === 'admin' && payload.u === ADMIN_USER
+        ? ensureAdminRecord()
+        : db.users[payload.u];
+    if (!user) {
+      res.status(401).json({ error: 'Conta do anfitrião não encontrada.' });
+      return;
+    }
+    const currentVersion =
+      typeof user.tokenVersion === 'number' && user.tokenVersion >= 1
+        ? Math.floor(user.tokenVersion)
+        : 1;
+    if (payload.v !== currentVersion) {
+      res.status(401).json({ error: 'Sessão encerrada. Faça login novamente.' });
+      return;
+    }
+    if (user.username !== room.hostUsername) {
+      res.status(403).json({ error: 'Apenas o criador desta sala de TV pode enviar comandos de anfitrião.' });
+      return;
+    }
+  } else if (!TV_ALLOWED_FROM_TV_TYPES.has(type)) {
+    res.status(403).json({ error: 'Tipo de evento não permitido para o receptor da TV.' });
+    return;
+  }
+
+  const data =
+    req.body?.data && typeof req.body.data === 'object' && !Array.isArray(req.body.data)
+      ? (req.body.data as Record<string, unknown>)
+      : {};
+  const serializedSize = Buffer.byteLength(JSON.stringify(data), 'utf8');
+  if (serializedSize > 65536) {
+    res.status(413).json({ error: 'Pacote de sinalização excedeu o limite permitido.' });
+    return;
+  }
+
+  room.lastActivityAt = Date.now();
+  const targets = from === 'host' ? room.tvClients : room.hostClients;
+  sendSsePayload(targets, {
+    type,
+    timestampMs: Date.now(),
+    data,
+  });
+  res.json({ ok: true, delivered: targets.size });
+});
+
+// =========================================================================
 // MÓDULO 6 — PiuKê 2.0 Backend (Task Locking, Cloudflare R2 48h, Groq Whisper, Modo Festa QR)
 // =========================================================================
 
@@ -3197,6 +3786,8 @@ async function startServer() {
           } else if (path.basename(filePath) === 'sw.js') {
             res.setHeader('Service-Worker-Allowed', '/');
             res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },
       })

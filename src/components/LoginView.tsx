@@ -386,9 +386,6 @@ export function LoginView({
   const passwordInputClass =
     'w-full h-11 pl-10 pr-11 rounded-2xl bg-[#050A18]/75 border border-cyan-400/25 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00D4FF] focus:bg-[#050A18]/95 transition-colors';
 
-  const simpleInputClass =
-    'w-full h-11 px-3.5 rounded-2xl bg-[#050A18]/75 border border-cyan-400/25 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00D4FF] focus:bg-[#050A18]/95 transition-colors';
-
   const simplePasswordInputClass =
     'w-full h-11 pl-3.5 pr-10 rounded-2xl bg-[#050A18]/75 border border-cyan-400/25 text-sm font-medium text-white placeholder:text-slate-400 focus:outline-none focus:border-[#00D4FF] focus:bg-[#050A18]/95 transition-colors';
 

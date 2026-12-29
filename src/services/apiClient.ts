@@ -933,3 +933,38 @@ export async function removePartyQueueItem(
   }
 }
 
+export interface YouTubeSyncedCaptionLine {
+  timeSec: number;
+  endTimeSec?: number;
+  text: string;
+  words?: Array<{ text: string; startSec: number; endSec: number }>;
+}
+
+export interface YouTubeSyncedCaptionsResponse {
+  found: boolean;
+  source?: string;
+  lines?: YouTubeSyncedCaptionLine[];
+  plainText?: string;
+  polished?: boolean;
+  reason?: string;
+}
+
+export async function fetchYouTubeSyncedCaptions(
+  token: string,
+  payload: { videoId: string; title?: string; artist?: string; plainLyrics?: string }
+): Promise<YouTubeSyncedCaptionsResponse> {
+  try {
+    const res = await fetchWithRenderRetry('/api/youtube/captions-sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await safeJson<YouTubeSyncedCaptionsResponse>(res);
+    return res.ok && data ? data : { found: false };
+  } catch {
+    return { found: false };
+  }
+}

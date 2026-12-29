@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import {
   Difficulty,
   DIFFICULTY_TOLERANCE_SEMITONES,
@@ -28,7 +28,7 @@ interface MelodyCanvasProps {
  * Exibe os blocos de gabarito da voz isolada (ou pista cromática no modo YouTube),
  * o rastro da voz do cantor em tempo real via YIN e o brilho dourado de Notas de Ouro (+2x bônus).
  */
-export function MelodyCanvas({
+export const MelodyCanvas = memo(function MelodyCanvas({
   referenceTrack,
   singerSamplesRef,
   currentTimeRef,
@@ -286,4 +286,4 @@ export function MelodyCanvas({
       )}
     </div>
   );
-}
+});

@@ -2,6 +2,9 @@ export interface VocalChainControls {
   analyserDryForYin: AnalyserNode;
   usingAudioWorklet: boolean;
   setMonitorEnabled: (enabled: boolean) => void;
+  setTvStreamEnabled: (enabled: boolean) => void;
+  getProcessedTvStream: () => MediaStream | null;
+  getTvExternalInputNode: () => GainNode | null;
   setMicVolume: (volume01: number) => void; // 0.0 a 1.4
   setEchoAmount: (amount01: number) => void; // 0.0 a 0.40 (reverb de sala + eco sutil)
   setGateThreshold: (rmsThreshold: number) => void; // 0.01 a 0.08 (0.015 padrão, 0.030 Modo TV/Festa)
@@ -286,18 +289,40 @@ export async function createDualVocalChain(
   delayToneFilter.connect(echoWetGain);
   echoWetGain.connect(safetyLimiter);
 
-  // Saída final limitada
+  // Saída 1: Alto-falante local (começa MUDO por padrão -> zero microfonia)
   safetyLimiter.connect(masterMonitorGain);
   masterMonitorGain.connect(audioCtx.destination);
 
+  // Saída 2: Stream isolado exclusivo para WebRTC da TV/Projetor
+  const tvSendGain = audioCtx.createGain();
+  tvSendGain.gain.value = 0.0;
+  const tvExternalMixGain = audioCtx.createGain();
+  tvExternalMixGain.gain.value = 0.0;
+  let tvMediaDest: MediaStreamAudioDestinationNode | null = null;
+  try {
+    if (typeof audioCtx.createMediaStreamDestination === 'function') {
+      tvMediaDest = audioCtx.createMediaStreamDestination();
+      safetyLimiter.connect(tvSendGain);
+      tvSendGain.connect(tvMediaDest);
+      tvExternalMixGain.connect(tvMediaDest);
+    }
+  } catch {
+    tvMediaDest = null;
+  }
+
   let monitorEnabled = initialMonitorEnabled;
+  let tvStreamEnabled = false;
   let userVolume = 0.85;
   let gateThreshold = 0.018;
   let lastVoiceDetectedMs = 0;
 
-  function applyMasterGain() {
-    const target = monitorEnabled ? userVolume : 0.0;
-    masterMonitorGain.gain.setTargetAtTime(target, audioCtx.currentTime, 0.02);
+  function applyOutputGains() {
+    // Regra absoluta anti-microfonia: se a voz vai para a TV, alto-falante local fica 100% mudo
+    const localTarget = monitorEnabled && !tvStreamEnabled ? userVolume : 0.0;
+    const tvTarget = tvStreamEnabled ? userVolume : 0.0;
+    masterMonitorGain.gain.setTargetAtTime(localTarget, audioCtx.currentTime, 0.02);
+    tvSendGain.gain.setTargetAtTime(tvTarget, audioCtx.currentTime, 0.02);
+    tvExternalMixGain.gain.setTargetAtTime(tvStreamEnabled ? 1.0 : 0.0, audioCtx.currentTime, 0.02);
   }
 
   return {
@@ -305,11 +330,27 @@ export async function createDualVocalChain(
     usingAudioWorklet,
     setMonitorEnabled(enabled: boolean) {
       monitorEnabled = enabled;
-      applyMasterGain();
+      if (enabled) {
+        tvStreamEnabled = false;
+      }
+      applyOutputGains();
+    },
+    setTvStreamEnabled(enabled: boolean) {
+      tvStreamEnabled = enabled;
+      if (enabled) {
+        monitorEnabled = false;
+      }
+      applyOutputGains();
+    },
+    getProcessedTvStream() {
+      return tvMediaDest ? tvMediaDest.stream : null;
+    },
+    getTvExternalInputNode() {
+      return tvMediaDest ? tvExternalMixGain : null;
     },
     setMicVolume(volume01: number) {
       userVolume = Math.max(0, Math.min(1.4, volume01));
-      applyMasterGain();
+      applyOutputGains();
     },
     setEchoAmount(amount01: number) {
       const safeAmount = Math.max(0, Math.min(0.4, amount01));
@@ -355,7 +396,7 @@ export async function createDualVocalChain(
       const outputLatencyMs = (extCtx.outputLatency || 0) * 1000;
       const baseLatencyMs = (audioCtx.baseLatency || 0) * 1000;
       if (outputLatencyMs + baseLatencyMs > 90) {
-        return 'Atraso alto detectado na saída de áudio. Para cantar sem eco atrasado, use cabo P2/HDMI ou desligue "Voz no som".';
+        return 'Atraso alto detectado na saída local. Use o Modo TV (/tv), cabo P2/HDMI ou mantenha Voz local desligada.';
       }
 
       try {
@@ -366,7 +407,7 @@ export async function createDualVocalChain(
             /bluetooth|airpods|buds|jbl|headset|cast|tv/i.test(d.label)
         );
         if (btOutput) {
-          return 'Saída Bluetooth/TV sem fio detectada: pode haver atraso físico na própria voz. Para festa sem atraso, prefira cabo P2/HDMI, microfone UHF direto na caixa ou desligue "Voz no som".';
+          return 'Bluetooth/TV sem fio detectado: para cantar sem atraso, use o Telão (/tv) via Wi-Fi ou cabo P2/HDMI.';
         }
       } catch {
         // navegador não expôs rótulos de saída
@@ -402,6 +443,8 @@ export async function createDualVocalChain(
         dryMonitorGain,
         safetyLimiter,
         masterMonitorGain,
+        tvSendGain,
+        tvExternalMixGain,
       ];
       for (const n of nodes) {
         try {

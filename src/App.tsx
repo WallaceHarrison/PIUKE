@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   Crown,
@@ -84,18 +84,46 @@ import {
   triggerTactileFeedback,
 } from './utils/nativeAndroid';
 import { ScoreBreakdown } from './utils/yinPitch';
-import { AdminPanel } from './components/AdminPanel';
-import { AndroidInstallModal, PWAInstallButton } from './components/AndroidInstallModal';
+import type { ActiveSongItem } from './components/KaraokeStage';
 import { IntroSplash } from './components/IntroSplash';
-import { ActiveSongItem, KaraokeStage } from './components/KaraokeStage';
-import { LoginView } from './components/LoginView';
-import { MediaCustomizerModal } from './components/MediaCustomizerModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { PartyGuestView } from './components/PartyGuestView';
-import { PartyQrModal } from './components/PartyQrModal';
-import { PixPaywallModal } from './components/PixPaywallModal';
-import { ScorecardView } from './components/ScorecardView';
-import { TvBridgeModal } from './components/TvBridgeModal';
+
+const AdminPanel = lazy(() =>
+  import('./components/AdminPanel').then((m) => ({ default: m.AdminPanel }))
+);
+const AndroidInstallModal = lazy(() =>
+  import('./components/AndroidInstallModal').then((m) => ({ default: m.AndroidInstallModal }))
+);
+const PWAInstallButton = lazy(() =>
+  import('./components/AndroidInstallModal').then((m) => ({ default: m.PWAInstallButton }))
+);
+const KaraokeStage = lazy(() =>
+  import('./components/KaraokeStage').then((m) => ({ default: m.KaraokeStage }))
+);
+const LoginView = lazy(() =>
+  import('./components/LoginView').then((m) => ({ default: m.LoginView }))
+);
+const MediaCustomizerModal = lazy(() =>
+  import('./components/MediaCustomizerModal').then((m) => ({ default: m.MediaCustomizerModal }))
+);
+const PartyGuestView = lazy(() =>
+  import('./components/PartyGuestView').then((m) => ({ default: m.PartyGuestView }))
+);
+const PartyQrModal = lazy(() =>
+  import('./components/PartyQrModal').then((m) => ({ default: m.PartyQrModal }))
+);
+const PixPaywallModal = lazy(() =>
+  import('./components/PixPaywallModal').then((m) => ({ default: m.PixPaywallModal }))
+);
+const ScorecardView = lazy(() =>
+  import('./components/ScorecardView').then((m) => ({ default: m.ScorecardView }))
+);
+const TvBridgeModal = lazy(() =>
+  import('./components/TvBridgeModal').then((m) => ({ default: m.TvBridgeModal }))
+);
+const TvReceiverView = lazy(() =>
+  import('./components/TvReceiverView').then((m) => ({ default: m.TvReceiverView }))
+);
 import {
   BottomNav,
   Button3D,
@@ -151,10 +179,41 @@ function extractPartySessionFromPath(): string | null {
   return match ? match[1].toUpperCase() : null;
 }
 
+function extractTvRouteFromPath(): { isTv: boolean; code: string | null } {
+  if (typeof window === 'undefined') return { isTv: false, code: null };
+  const match = window.location.pathname.match(/^\/tv(?:\/(\d{4}))?\/?$/);
+  return match ? { isTv: true, code: match[1] || null } : { isTv: false, code: null };
+}
+
+function LazyRouteFallback({ dark = false, label = 'Carregando PiuKê...' }: { dark?: boolean; label?: string }) {
+  return (
+    <div
+      className={`min-h-[100dvh] flex flex-col items-center justify-center gap-3 p-6 ${
+        dark ? 'bg-[#050814] text-white' : 'bg-[#F4F7FA] text-[#0F172A]'
+      }`}
+    >
+      <Loader2 className="w-8 h-8 animate-spin text-[#00D4FF]" />
+      <p className="text-xs font-extrabold tracking-wide opacity-80">{label}</p>
+    </div>
+  );
+}
+
 export default function App() {
   const partyRouteSessionId = extractPartySessionFromPath();
   if (partyRouteSessionId) {
-    return <PartyGuestView sessionId={partyRouteSessionId} />;
+    return (
+      <Suspense fallback={<LazyRouteFallback label="Abrindo Modo Festa..." />}>
+        <PartyGuestView sessionId={partyRouteSessionId} />
+      </Suspense>
+    );
+  }
+  const tvRoute = extractTvRouteFromPath();
+  if (tvRoute.isTv) {
+    return (
+      <Suspense fallback={<LazyRouteFallback dark label="Abrindo Telão PiuKê..." />}>
+        <TvReceiverView initialCode={tvRoute.code} />
+      </Suspense>
+    );
   }
   return <PiukeMainApp />;
 }
@@ -210,6 +269,7 @@ function PiukeMainApp() {
   const [introRevealSignal, setIntroRevealSignal] = useState(0);
   const [tvStatus, setTvStatus] = useState<TvConnectionStatus>('disconnected');
   const [tvStatusDetail, setTvStatusDetail] = useState<string | undefined>(undefined);
+  const [tvRoomCode, setTvRoomCode] = useState<string | null>(null);
   const [customMedia, setCustomMedia] = useState<Partial<Record<CustomMediaSlot, string>>>({});
   const [cacheVersion, setCacheVersion] = useState(0);
 
@@ -221,9 +281,10 @@ function PiukeMainApp() {
   useEffect(() => {
     configureNativeStatusBar();
     const bridge = tvBridgeRef.current!;
-    bridge.setStatusListener((st, detail) => {
+    bridge.setStatusListener((st, detail, code) => {
       setTvStatus(st);
       setTvStatusDetail(detail);
+      setTvRoomCode(code ?? null);
     });
     return () => bridge.disconnect();
   }, []);
@@ -544,17 +605,29 @@ function PiukeMainApp() {
       if (!session) {
         throw new Error('Sessão expirada.');
       }
+      const searchMode: 'karaoke' | 'original' = ytKaraokeOnly ? 'karaoke' : 'original';
       if (item.durationSec && item.durationSec > MAX_DURATION_SECONDS) {
         showToast(
           `Vídeo com mais de 7 min (${Math.round(item.durationSec / 60)} min): IA desativada, abrindo em Modo YouTube simples.`
         );
       }
       const cleaned = await cleanSongMetadataWithGemini(session.token, item.title);
-      const bundle = await fetchMultiSourceLyrics({
-        artist: cleaned.artist,
-        title: cleaned.title || item.title,
-        videoDurationSec: item.durationSec || undefined,
-      });
+      // Na aba "Versão Karaokê", abre direto sem travar buscando letra pesada; na aba "Vídeo Original", busca referência de texto (LRCLIB/Lyrica) para o Gemini revisar a legenda real do vídeo.
+      const bundle =
+        searchMode === 'karaoke'
+          ? {
+              lines: [],
+              plainText: '',
+              source: 'none' as const,
+              lyricsDurationSec: undefined,
+              syncWarning: false,
+              syncDiffSec: 0,
+            }
+          : await fetchMultiSourceLyrics({
+              artist: cleaned.artist,
+              title: cleaned.title || item.title,
+              videoDurationSec: item.durationSec || undefined,
+            });
       return {
         key: `yt:${item.videoId}`,
         title: cleaned.title || item.title,
@@ -562,6 +635,7 @@ function PiukeMainApp() {
         sourceType: 'youtube',
         youtubeVideoId: item.videoId,
         youtubeThumbnail: item.thumbnail,
+        youtubeSearchMode: searchMode,
         lyrics: bundle.lines,
         plainLyrics: bundle.plainText || undefined,
         lyricsSource: bundle.source,
@@ -571,7 +645,7 @@ function PiukeMainApp() {
         syncDiffSec: bundle.syncDiffSec,
       };
     },
-    [session, showToast]
+    [session, showToast, ytKaraokeOnly]
   );
 
   const handlePlayYoutubeResult = async (item: YouTubeSearchResult) => {
@@ -903,24 +977,26 @@ function PiukeMainApp() {
   if (!session) {
     return (
       <>
-        <LoginView
-          bootstrap={bootstrap}
-          customMedia={customMedia}
-          onAuthenticated={(newSession, rememberMe = true) => {
-            persistSessionRef.current = rememberMe;
-            if (rememberMe) {
-              saveSession(newSession);
-            } else {
-              clearSavedSession();
-            }
-            setSession(newSession);
-            setViewMode('hub');
-            setActiveTab('home');
-          }}
-          onOpenAndroidInstall={() => setShowAndroidModal(true)}
-          onReplayIntro={() => setShowIntro(true)}
-          revealSignal={introRevealSignal}
-        />
+        <Suspense fallback={<LazyRouteFallback dark label="Preparando entrada do PiuKê..." />}>
+          <LoginView
+            bootstrap={bootstrap}
+            customMedia={customMedia}
+            onAuthenticated={(newSession, rememberMe = true) => {
+              persistSessionRef.current = rememberMe;
+              if (rememberMe) {
+                saveSession(newSession);
+              } else {
+                clearSavedSession();
+              }
+              setSession(newSession);
+              setViewMode('hub');
+              setActiveTab('home');
+            }}
+            onOpenAndroidInstall={() => setShowAndroidModal(true)}
+            onReplayIntro={() => setShowIntro(true)}
+            revealSignal={introRevealSignal}
+          />
+        </Suspense>
         {showIntro && (
           <IntroSplash
             customMedia={customMedia}
@@ -928,10 +1004,14 @@ function PiukeMainApp() {
             onFinish={() => setShowIntro(false)}
           />
         )}
-        <AndroidInstallModal
-          open={showAndroidModal}
-          onClose={() => setShowAndroidModal(false)}
-        />
+        {showAndroidModal && (
+          <Suspense fallback={null}>
+            <AndroidInstallModal
+              open={showAndroidModal}
+              onClose={() => setShowAndroidModal(false)}
+            />
+          </Suspense>
+        )}
         <OfflineIndicator />
       </>
     );
@@ -940,62 +1020,72 @@ function PiukeMainApp() {
   if (viewMode === 'stage' && activeSong) {
     return (
       <>
-        <KaraokeStage
-          song={activeSong}
-          authToken={session.token}
-          difficulty={difficulty}
-          onDifficultyChange={setDifficulty}
-          planSummaryText={planSummaryText}
-          tvBridge={tvBridgeRef.current}
-          tvStatus={tvStatus}
-          onOpenTvModal={() => setShowTvModal(true)}
-          customMedia={customMedia}
-          nextQueueSong={nextQueueCandidate}
-          onPreloadedTrackMeta={handlePreloadedTrackMeta}
-          onUpdateSongLyrics={handleUpdateSongLyrics}
-          onExit={() => {
-            setCacheVersion((v) => v + 1);
-            setViewMode('hub');
-          }}
-          onFinish={(score) => {
-            setCacheVersion((v) => v + 1);
-            const rewards = recordSongPerformance(activeSong.key, score.total);
-            setGamificationProfile(rewards.profile);
-            setLastRewards({
-              xpEarned: rewards.xpEarned,
-              starsEarned: rewards.starsEarned,
-            });
-            setLastScore(score);
-            setViewMode('scorecard');
-          }}
-        />
-        <TvBridgeModal
-          open={showTvModal}
-          bridge={tvBridgeRef.current}
-          status={tvStatus}
-          statusDetail={tvStatusDetail}
-          onClose={() => setShowTvModal(false)}
-        />
+        <Suspense fallback={<LazyRouteFallback label="Abrindo palco de karaokê..." />}>
+          <KaraokeStage
+            song={activeSong}
+            authToken={session.token}
+            difficulty={difficulty}
+            onDifficultyChange={setDifficulty}
+            planSummaryText={planSummaryText}
+            tvBridge={tvBridgeRef.current}
+            tvStatus={tvStatus}
+            onOpenTvModal={() => setShowTvModal(true)}
+            customMedia={customMedia}
+            nextQueueSong={nextQueueCandidate}
+            onPreloadedTrackMeta={handlePreloadedTrackMeta}
+            onUpdateSongLyrics={handleUpdateSongLyrics}
+            onExit={() => {
+              setCacheVersion((v) => v + 1);
+              setViewMode('hub');
+            }}
+            onFinish={(score) => {
+              setCacheVersion((v) => v + 1);
+              const rewards = recordSongPerformance(activeSong.key, score.total);
+              setGamificationProfile(rewards.profile);
+              setLastRewards({
+                xpEarned: rewards.xpEarned,
+                starsEarned: rewards.starsEarned,
+              });
+              setLastScore(score);
+              setViewMode('scorecard');
+            }}
+          />
+        </Suspense>
+        {showTvModal && (
+          <Suspense fallback={null}>
+            <TvBridgeModal
+              open={showTvModal}
+              authToken={session.token}
+              bridge={tvBridgeRef.current}
+              status={tvStatus}
+              roomCode={tvRoomCode}
+              statusDetail={tvStatusDetail}
+              onClose={() => setShowTvModal(false)}
+            />
+          </Suspense>
+        )}
       </>
     );
   }
 
   if (viewMode === 'scorecard' && activeSong && lastScore) {
     return (
-      <ScorecardView
-        songTitle={activeSong.title}
-        songArtist={activeSong.artist}
-        sourceType={activeSong.sourceType}
-        score={lastScore}
-        token={session.token}
-        hasNextInQueue={queue.length > 0}
-        customMedia={customMedia}
-        xpEarned={lastRewards?.xpEarned}
-        starsEarned={lastRewards?.starsEarned}
-        onReplay={() => launchSong(activeSong, true)}
-        onNextSong={handleStartNextFromQueue}
-        onBackHome={() => setViewMode('hub')}
-      />
+      <Suspense fallback={<LazyRouteFallback label="Calculando nota final..." />}>
+        <ScorecardView
+          songTitle={activeSong.title}
+          songArtist={activeSong.artist}
+          sourceType={activeSong.sourceType}
+          score={lastScore}
+          token={session.token}
+          hasNextInQueue={queue.length > 0}
+          customMedia={customMedia}
+          xpEarned={lastRewards?.xpEarned}
+          starsEarned={lastRewards?.starsEarned}
+          onReplay={() => launchSong(activeSong, true)}
+          onNextSong={handleStartNextFromQueue}
+          onBackHome={() => setViewMode('hub')}
+        />
+      </Suspense>
     );
   }
 
@@ -1637,7 +1727,9 @@ function PiukeMainApp() {
                   </p>
                 </div>
               </div>
-              <PWAInstallButton onOpenModal={() => setShowAndroidModal(true)} variant="card" />
+              <Suspense fallback={null}>
+                <PWAInstallButton onOpenModal={() => setShowAndroidModal(true)} variant="card" />
+              </Suspense>
             </GamifiedCard>
 
             <GamifiedCard className="p-5 space-y-3">
@@ -1788,24 +1880,32 @@ function PiukeMainApp() {
                 </Button3D>
 
                 {showAdminPanel && (
-                  <AdminPanel
-                    token={session.token}
-                    customMedia={customMedia}
-                    onOpenMediaModal={() => setShowMediaModal(true)}
-                    onSettingsChanged={(freeTrialSongs, subscriptionPriceBrl, newAnnualPriceBrl) => {
-                      setBootstrap((prev) =>
-                        prev
-                          ? {
-                              ...prev,
-                              freeTrialSongs,
-                              subscriptionPriceBrl,
-                              annualPriceBrl: newAnnualPriceBrl,
-                              annualMonthlyBrl: Math.round((newAnnualPriceBrl / 12) * 100) / 100,
-                            }
-                          : prev
-                      );
-                    }}
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="p-6 text-center text-xs font-bold text-[#64748B]">
+                        Carregando painel administrativo...
+                      </div>
+                    }
+                  >
+                    <AdminPanel
+                      token={session.token}
+                      customMedia={customMedia}
+                      onOpenMediaModal={() => setShowMediaModal(true)}
+                      onSettingsChanged={(freeTrialSongs, subscriptionPriceBrl, newAnnualPriceBrl) => {
+                        setBootstrap((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                freeTrialSongs,
+                                subscriptionPriceBrl,
+                                annualPriceBrl: newAnnualPriceBrl,
+                                annualMonthlyBrl: Math.round((newAnnualPriceBrl / 12) * 100) / 100,
+                              }
+                            : prev
+                        );
+                      }}
+                    />
+                  </Suspense>
                 )}
               </div>
             )}
@@ -1820,66 +1920,88 @@ function PiukeMainApp() {
         onSelectTab={setActiveTab}
       />
 
-      {/* Native Bottom Sheets */}
-      <PixPaywallModal
-        open={showPixModal}
-        token={session.token}
-        monthlyPriceBrl={priceBrl}
-        annualPriceBrl={annualPriceBrl}
-        onClose={() => {
-          setShowPixModal(false);
-          setPendingSongAfterPix(null);
-        }}
-        onApproved={(newPlanStatus, newPlanType, validUntil) => {
-          setSession((prev) =>
-            prev
-              ? { ...prev, planStatus: newPlanStatus, planType: newPlanType, validUntil }
-              : prev
-          );
-          setShowPixModal(false);
-          showToast(
-            newPlanType === 'annual'
-              ? 'Plano Anual PiuKê ativado por 365 dias!'
-              : 'Plano Mensal PiuKê ativado por 30 dias!'
-          );
-          if (pendingSongAfterPix) {
-            const target = pendingSongAfterPix;
-            setPendingSongAfterPix(null);
-            launchSong(target);
-          }
-        }}
-      />
+      {/* Native Bottom Sheets (carregados sob demanda ao abrir) */}
+      {showPixModal && (
+        <Suspense fallback={null}>
+          <PixPaywallModal
+            open={showPixModal}
+            token={session.token}
+            monthlyPriceBrl={priceBrl}
+            annualPriceBrl={annualPriceBrl}
+            onClose={() => {
+              setShowPixModal(false);
+              setPendingSongAfterPix(null);
+            }}
+            onApproved={(newPlanStatus, newPlanType, validUntil) => {
+              setSession((prev) =>
+                prev
+                  ? { ...prev, planStatus: newPlanStatus, planType: newPlanType, validUntil }
+                  : prev
+              );
+              setShowPixModal(false);
+              showToast(
+                newPlanType === 'annual'
+                  ? 'Plano Anual PiuKê ativado por 365 dias!'
+                  : 'Plano Mensal PiuKê ativado por 30 dias!'
+              );
+              if (pendingSongAfterPix) {
+                const target = pendingSongAfterPix;
+                setPendingSongAfterPix(null);
+                launchSong(target);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <TvBridgeModal
-        open={showTvModal}
-        bridge={tvBridgeRef.current}
-        status={tvStatus}
-        statusDetail={tvStatusDetail}
-        onClose={() => setShowTvModal(false)}
-      />
+      {showTvModal && (
+        <Suspense fallback={null}>
+          <TvBridgeModal
+            open={showTvModal}
+            authToken={session.token}
+            bridge={tvBridgeRef.current}
+            status={tvStatus}
+            roomCode={tvRoomCode}
+            statusDetail={tvStatusDetail}
+            onClose={() => setShowTvModal(false)}
+          />
+        </Suspense>
+      )}
 
-      <MediaCustomizerModal
-        open={showMediaModal}
-        customMedia={customMedia}
-        onUploadSlot={handleUploadMediaSlot}
-        onResetSlot={handleResetMediaSlot}
-        onClose={() => setShowMediaModal(false)}
-      />
+      {showMediaModal && (
+        <Suspense fallback={null}>
+          <MediaCustomizerModal
+            open={showMediaModal}
+            customMedia={customMedia}
+            onUploadSlot={handleUploadMediaSlot}
+            onResetSlot={handleResetMediaSlot}
+            onClose={() => setShowMediaModal(false)}
+          />
+        </Suspense>
+      )}
 
-      <AndroidInstallModal
-        open={showAndroidModal}
-        onClose={() => setShowAndroidModal(false)}
-      />
+      {showAndroidModal && (
+        <Suspense fallback={null}>
+          <AndroidInstallModal
+            open={showAndroidModal}
+            onClose={() => setShowAndroidModal(false)}
+          />
+        </Suspense>
+      )}
 
-      <PartyQrModal
-        open={showPartyQrModal}
-        sessionId={partySessionId}
-        creating={partyCreating}
-        error={partyError}
-        guestQueueCount={queue.filter((item) => Boolean(item.requestedBy)).length}
-        onCreateSession={handleCreatePartySession}
-        onClose={() => setShowPartyQrModal(false)}
-      />
+      {showPartyQrModal && (
+        <Suspense fallback={null}>
+          <PartyQrModal
+            open={showPartyQrModal}
+            sessionId={partySessionId}
+            creating={partyCreating}
+            error={partyError}
+            guestQueueCount={queue.filter((item) => Boolean(item.requestedBy)).length}
+            onCreateSession={handleCreatePartySession}
+            onClose={() => setShowPartyQrModal(false)}
+          />
+        </Suspense>
+      )}
 
       <OfflineIndicator />
     </div>
